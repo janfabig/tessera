@@ -180,7 +180,10 @@ public struct Layouts<ID: Hashable> {
             // That layout keeps a window on screen: a Space switch takes all of them away at once.
             let gone = onScreen.subtracting(present)
             var tabs = Set<ID>()
-            for tab in windows where !onScreen.contains(tab.id) && !standing.contains(where: { $0.contains(tab.id) }) {
+            // When every window of the last look is gone, the whole screen changed (a Space switch, or what
+            // happened while Tessera was not running): windows where others were are not their tabs.
+            let screenChanged = onScreen.isDisjoint(with: present)
+            for tab in windows where !screenChanged && !onScreen.contains(tab.id) && !standing.contains(where: { $0.contains(tab.id) }) {
                 let siblings = gone.filter { frames[$0] == tab.frame }
                 // A tab that replaced a sibling never counts as moved, even when it joins nothing.
                 if !siblings.isEmpty { tabs.insert(tab.id) }
@@ -191,16 +194,8 @@ public struct Layouts<ID: Hashable> {
                 }
             }
             // A display that comes or goes moves every window at once; nobody arranged them.
-            for moved in windows where !tabs.contains(moved.id) && frames[moved.id] != moved.frame {
-                guard frames[moved.id] != nil else {
-                    // A window seen for the first time forms a layout only where it takes no partner away:
-                    // started at login, Tessera looks before the apps reopen their windows already tiled.
-                    if let layout = inView.first(where: { $0.contains(moved.id) }),
-                       standing.allSatisfy({ $0.isDisjoint(with: layout) || $0.isSubset(of: layout) }) {
-                        form(layout)
-                    }
-                    continue
-                }
+            let changed = windows.filter { !tabs.contains($0.id) && frames[$0.id] != $0.frame }
+            for moved in changed where frames[moved.id] != nil {
                 // A window that moved has left the layouts it formed before; the rest of each is still
                 // remembered, unless an older layout without it holds that rest: then that one comes back.
                 let without = formed.filter { !$0.contains(moved.id) }
@@ -212,6 +207,16 @@ public struct Layouts<ID: Hashable> {
                     form(layout, moved: moved.id)
                 } else if let old = standing.firstIndex(where: { $0.contains(moved.id) }) {
                     settle(standing.remove(at: old).subtracting([moved.id]))
+                }
+            }
+            // After the moves, so a new window is judged by the layouts as the moves left them: several
+            // changes can land in one look, as when Tessera was not running.
+            for new in changed where frames[new.id] == nil {
+                // A window seen for the first time forms a layout only where it takes no partner away:
+                // started at login, Tessera looks before the apps reopen their windows already tiled.
+                if let layout = inView.first(where: { $0.contains(new.id) }),
+                   standing.allSatisfy({ $0.isDisjoint(with: layout) || $0.isSubset(of: layout) }) {
+                    form(layout)
                 }
             }
         }
@@ -265,3 +270,7 @@ public struct Layouts<ID: Hashable> {
         Set(standing.filter { $0.intersection(present).count >= 2 }.joined())
     }
 }
+
+/// Saved when Tessera quits and read when it starts, so an update or restart keeps what was arranged.
+/// Only meaningful within one login session: window numbers start over after a reboot or a new login.
+extension Layouts: Codable where ID: Codable {}

@@ -59,8 +59,10 @@ window and no Dock icon, only a small icon of nine squares in the menu bar.
 
    Click the nine squares in the menu bar.
 
+   - Window Switcher: see below. Off until you tick it.
    - Pause Grouping: switching raises only the window you pick, until you
-     untick it. The icon is greyed out meanwhile.
+     untick it. The icon is greyed out meanwhile, and the switcher shows
+     grouped windows separately.
    - Start at Login: whether Tessera starts when you log in.
    - Hide Menu Bar Icon: Tessera keeps working without the icon. To get it
      back, open Tessera.app again (for example from your Applications
@@ -68,10 +70,35 @@ window and no Dock icon, only a small icon of nine squares in the menu bar.
    - Quit Tessera.
 
 
-6. Updates
+6. The window switcher
+
+   Tessera can replace AltTab or macOS's app switcher. Quit AltTab first
+   (two switchers cannot share the keys), then tick "Window Switcher".
+
+   - Cmd-Tab shows all windows of the current desktop, the last used first.
+     Keep Cmd held, press Tab to move on (Shift-Tab back, arrow keys too),
+     let go to switch. Esc cancels; a click picks a window.
+   - Option and the key above Tab (^ on a German keyboard) shows only the
+     front app's windows.
+   - Windows you tiled together are one entry, pictured as they sit on
+     screen; picking it brings them all forward.
+
+   The pictures need Screen Recording: macOS asks when you tick the item.
+   Without it, Tessera shows app icons. Untick the item to hand Cmd-Tab
+   back to AltTab or macOS.
+
+   While the switcher is on, macOS's own Cmd-Tab is switched off, so it
+   cannot pop up in password fields either. Tessera switches it back on
+   when you untick the item or quit Tessera. Only if Tessera crashes does
+   Cmd-Tab do nothing until you open Tessera again.
+
+
+7. Updates
 
    Quit Tessera and replace Tessera.app in your Applications folder with the
-   new one. Do step 2 again. macOS then treats it as a new app, so in
+   new one and do step 2 again. Its Accessibility access stays.
+
+   If Tessera does nothing after an update, macOS has not recognised it: in
    Privacy & Security -> Accessibility select the old Tessera entry, remove
    it with the minus button and open Tessera to be asked again.
 

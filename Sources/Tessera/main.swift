@@ -14,6 +14,7 @@ var layouts = Layouts<CGWindowID>()
 var observation: Timer?
 var loggedLayouts: [Set<CGWindowID>] = []
 var paused = false
+var recent = RecentWindows<CGWindowID>()
 
 func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     var value: CFTypeRef?
@@ -91,12 +92,48 @@ func allWindows() -> [Window] {
         .map { ($0.element, $0.frame, $0.number) }
 }
 
+/// The login session window numbers belong to: they start over after a reboot or a new login, so saved
+/// layouts from another session would pair unrelated windows.
+func sessionMarker() -> String {
+    var boot = timeval()
+    var size = MemoryLayout<timeval>.size
+    sysctlbyname("kern.boottime", &boot, &size, nil, 0)
+    let session = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionUniqueSessionUUID"]
+    return "\(boot.tv_sec) \(session.map { String(describing: $0) } ?? "")"
+}
+
+let layoutsKey = "layouts"
+
+func saveLayouts() {
+    guard let data = try? JSONEncoder().encode(layouts), let displays = try? JSONEncoder().encode(displayBounds()) else {
+        // An older save must not come back after a restart as if it were current.
+        UserDefaults.standard.removeObject(forKey: layoutsKey)
+        log("could not save the arranged layouts")
+        return
+    }
+    UserDefaults.standard.set(["session": sessionMarker(), "displays": displays, "layouts": data], forKey: layoutsKey)
+}
+
+/// What was arranged before Tessera restarted, for example for an update, in the same login session.
+/// After a display change Tessera starts fresh: what moved meanwhile cannot be told from what the
+/// system moved, and the first look learns the tiles in view as they are now.
+func restoreLayouts() {
+    guard let saved = UserDefaults.standard.dictionary(forKey: layoutsKey), saved["session"] as? String == sessionMarker(),
+          let displays = saved["displays"] as? Data, (try? JSONDecoder().decode([CGRect].self, from: displays)) == displayBounds(),
+          let data = saved["layouts"] as? Data,
+          let restored = try? JSONDecoder().decode(Layouts<CGWindowID>.self, from: data) else { return }
+    layouts = restored
+    log("restored arranged together: \(layouts.standing.map { $0.sorted() })")
+}
+
 /// Looks at which windows were moved once the screen has settled: snapping animates, and the window
 /// server reorders a moment after a switch.
 func observeSoon() {
     observation?.invalidate()
     observation = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
         layouts.observe(allWindows().map { ($0.number, $0.frame) }, displays: displayBounds())
+        saveLayouts()
+        publishSwitcherSnapshot()
         if layouts.standing != loggedLayouts {
             loggedLayouts = layouts.standing
             log("arranged together: \(layouts.standing.map { $0.sorted() })")
@@ -116,6 +153,7 @@ func attach(_ pid: pid_t) {
         let pid = owner(of: element)
         // Raising a background window makes its app report a focus change; following it would loop.
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        noteFocus(in: pid)
         focusMoved(in: pid)
     }
     let app = AXUIElementCreateApplication(pid)
@@ -129,6 +167,23 @@ func attach(_ pid: pid_t) {
     observers[pid] = observer
 }
 
+/// Records the app's focused window as the one used last, for the switcher's order.
+func noteFocus(in pid: pid_t) {
+    guard let focused = focusedWindow(of: pid) else { return }
+    var number: CGWindowID = 0
+    if _AXUIElementGetWindow(focused, &number) == .success, number != 0 { noteUse(number) }
+}
+
+func noteUse(_ window: CGWindowID) {
+    recent.focus(window)
+    publishSwitcherSnapshot()
+}
+
+/// Hands the order of use and the remembered layouts to the switcher's key thread.
+func publishSwitcherSnapshot() {
+    WindowSwitcher.shared.publish(recent: recent, groups: paused ? [] : layouts.standing)
+}
+
 /// Raises the hidden members of the group of an app's focused window. Runs when the app is activated
 /// or reports a focus change between its own windows. The group is the layout the window was last
 /// arranged in, checked against the current frames.
@@ -139,6 +194,7 @@ func focusMoved(in pid: pid_t) {
     // Our raises can echo back as focus reports for the window just handled; following them would loop.
     if let lastFocused, CFEqual(lastFocused, focused) { return }
     lastFocused = focused
+    let started = Date()
 
     // A snap just before this switch is looked at now, before the switch covers it.
     if observation?.isValid == true { observation?.fire() }
@@ -148,7 +204,7 @@ func focusMoved(in pid: pid_t) {
     let raised = windowsToRaise(
         picked: picked.number, windows: windows.map { ($0.number, $0.frame) }, displays: displayBounds(), partners: partners, taken: layouts.grouped(among: Set(windows.map(\.number)))
     ).compactMap { number in windows.first { $0.number == number } }
-    log("picked \(describe(picked)), remembered partners \(partners.sorted()), raising \(raised.map(describe)), back to front: \(windows.map(describe))")
+    log("picked \(describe(picked)), remembered partners \(partners.sorted()), raising \(raised.map(describe)) after \(Int(Date().timeIntervalSince(started) * 1000)) ms, back to front: \(windows.map(describe))")
     observeSoon()  // a new window has no move to announce it
 
     let others = raised.map(\.element)
@@ -171,6 +227,7 @@ func start() {
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
         attach(app.processIdentifier)
     }
+    restoreLayouts()
     observeSoon()
     let center = NSWorkspace.shared.notificationCenter
     // Switching between apps (AltTab, Dock, Cmd-Tab) reports only an activation, never a focus change.
@@ -178,12 +235,14 @@ func start() {
         lastFocused = nil  // an activation is never an echo of our own raises
         guard let app = runningApp(note), app.activationPolicy == .regular else { return }
         attach(app.processIdentifier)  // covers apps launched after Tessera
+        noteFocus(in: app.processIdentifier)
         focusMoved(in: app.processIdentifier)
     }
     center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
         guard let app = runningApp(note), let observer = observers.removeValue(forKey: app.processIdentifier) else { return }
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
     }
+    if UserDefaults.standard.bool(forKey: WindowSwitcher.enabledKey) { WindowSwitcher.shared.enable() }
 }
 
 /// Three by three mosaic stones with one lit, as in the app icon. A template image, so macOS tints it.
@@ -205,9 +264,10 @@ func mosaicGlyph() -> NSImage {
 }
 let litStone = (row: 0, column: 2)
 
-/// The menu bar icon: pause grouping, start at login, hide the icon, quit.
+/// The menu bar icon: window switcher, pause grouping, start at login, hide the icon, quit.
 final class Menu: NSObject, NSMenuDelegate, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let switcher = NSMenuItem(title: "Window Switcher", action: #selector(toggleSwitcher), keyEquivalent: "")
     let pause = NSMenuItem(title: "Pause Grouping", action: #selector(togglePause), keyEquivalent: "")
     let login = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
 
@@ -217,7 +277,7 @@ final class Menu: NSObject, NSMenuDelegate, NSApplicationDelegate {
         item.button?.toolTip = "Tessera"
         let menu = NSMenu()
         menu.delegate = self
-        for entry in [pause, login] {
+        for entry in [switcher, pause, login] {
             entry.target = self
             menu.addItem(entry)
         }
@@ -233,13 +293,26 @@ final class Menu: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        switcher.state = WindowSwitcher.shared.enabled ? .on : .off
         pause.state = paused ? .on : .off
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    /// Off hands ⌘⇥ back to AltTab or macOS at once. The choice is kept for the next start.
+    @objc func toggleSwitcher() {
+        let switcher = WindowSwitcher.shared
+        if switcher.enabled { switcher.disable() } else if !switcher.enable() { return }  // no Accessibility yet
+        UserDefaults.standard.set(switcher.enabled, forKey: WindowSwitcher.enabledKey)
     }
 
     @objc func togglePause() {
         paused.toggle()
         item.button?.appearsDisabled = paused
+        publishSwitcherSnapshot()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        WindowSwitcher.shared.restoreNativeSwitcher()
     }
 
     @objc func hideIcon() {
@@ -277,6 +350,19 @@ let app = NSApplication.shared
 let hiddenKey = "menuBarIconHidden"
 let menu = Menu()
 app.delegate = menu
+
+// Quitting from Activity Monitor or with pkill skips applicationWillTerminate; macOS's own ⌘⇥ must
+// still come back, or it does nothing until Tessera runs again.
+let quitSignals = [SIGTERM, SIGINT, SIGHUP].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler {
+        WindowSwitcher.shared.restoreNativeSwitcher()
+        exit(0)
+    }
+    source.resume()
+    return source
+}
 
 // macOS shows its own Accessibility prompt; Tessera starts as soon as access is granted, no restart needed.
 if AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {

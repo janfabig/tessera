@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import TesseraCore
 
@@ -503,6 +504,61 @@ struct LayoutMemoryTests {
         var desk = Desk(displays: displays)
         zip(["a", "b", "c"], thirds).forEach { desk.put($0.0, at: $0.1) }
         #expect(desk.layouts.partners(of: "b") == ["a", "c"])
+    }
+
+    /// Tessera quits and starts again with what it saved.
+    func restarted(_ layouts: Layouts<String>) throws -> Layouts<String> {
+        try JSONDecoder().decode(Layouts<String>.self, from: JSONEncoder().encode(layouts))
+    }
+
+    // Regression, found live with the switcher: Tessera forgot its layouts on every restart and re-learned
+    // only the tiles in view, so a quarter covered at that moment was shown apart from its half.
+    @Test("layouts survive a restart, also with a member covered")
+    func layoutsSurviveRestart() throws {
+        var desk = desk([("half", left), ("top", topRight), ("bottom", bottomRight)])
+        // A loose window hides all of the bottom quarter and a little of the top one.
+        desk.put("word", at: CGRect(x: 2400, y: 500, width: 1000, height: 600))
+        desk.layouts = try restarted(desk.layouts)
+        desk.look()
+        desk.pick("bottom")
+        #expect(desk.layouts.partners(of: "half") == ["top", "bottom"])
+        #expect(desk.isAbove("half", "word") && desk.isAbove("top", "word"))
+    }
+
+    // Regression, from review: in one look the new window came first, while the pair it replaces was still
+    // standing, so it was refused for taking a partner, and the move that broke that pair came too late.
+    @Test("a partner replaced by a new window while Tessera was stopped is learned, whatever lies in front")
+    func replacedWhileStopped() throws {
+        var desk = desk([("a", left), ("b", right)])
+        let saved = try restarted(desk.layouts)
+        let away = CGRect(x: 1600, y: 100, width: 600, height: 400)
+        desk.stack = [("a", left), ("c", right), ("b", away)]  // b dragged off and clicked again, c snapped in
+        desk.layouts = saved
+        desk.look()
+        #expect(desk.layouts.partners(of: "a") == ["c"])
+    }
+
+    // Regression, from review: windows at exactly the frames of the windows gone since the last look were
+    // taken for native tabs of them, even when every window of the last look was gone, as after a Space switch.
+    @Test("tiles on a Space never looked at form their layout, also at the frames of another layout")
+    func unseenSpaceSameTiles() throws {
+        var desk = desk([("a", left), ("b", right)])
+        desk.stack = [("c", left), ("d", right)]
+        desk.look()
+        #expect(desk.layouts.partners(of: "c") == ["d"])
+        desk.stack = [("a", left), ("b", right)]
+        desk.look()
+        #expect(desk.layouts.partners(of: "a") == ["b"])
+    }
+
+    @Test("a window moved while Tessera was not running has left its layout")
+    func movedWhileStopped() throws {
+        var desk = desk([("a", left), ("b", right)])
+        let saved = try restarted(desk.layouts)
+        desk.stack = desk.stack.map { $0.id == "b" ? ("b", floating) : $0 }
+        desk.layouts = saved
+        desk.look()
+        #expect(desk.layouts.partners(of: "a").isEmpty)
     }
 
     // Regression: unplugging the external display moves every window at once and wiped the memory.

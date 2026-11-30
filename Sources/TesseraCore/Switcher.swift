@@ -1,0 +1,137 @@
+import CoreGraphics
+
+/// The order in which windows were last used, for the switcher's list.
+public struct RecentWindows<ID: Hashable> {
+    private var stamps: [ID: Int] = [:]
+    private var clock = 0
+
+    public init() {}
+
+    public mutating func focus(_ window: ID) {
+        clock += 1
+        stamps[window] = clock
+    }
+
+    /// The present windows, most recently used first. Windows never seen focused follow in the order
+    /// given, which is front to back, so a window used before Tessera started keeps its place.
+    public func ordered(_ present: [ID]) -> [ID] {
+        let known = present.filter { stamps[$0] != nil }.sorted { stamps[$0]! > stamps[$1]! }
+        return known + present.filter { stamps[$0] == nil }
+    }
+
+    /// Drops windows that no longer exist, so the record does not grow with every window ever opened.
+    public mutating func keep(only present: Set<ID>) {
+        stamps = stamps.filter { present.contains($0.key) }
+    }
+}
+
+/// One entry in the switcher: a single window, or a remembered layout shown as one.
+/// The first member is the one to focus: the member used last.
+public struct SwitcherEntry<ID: Hashable>: Equatable {
+    public let members: [ID]
+}
+
+/// The switcher's entries for windows listed most recently used first. A layout with at least two
+/// listed members becomes one entry, standing where its most recently used member stands.
+public func switcherEntries<ID: Hashable>(_ recent: [ID], layouts: [Set<ID>]) -> [SwitcherEntry<ID>] {
+    var taken = Set<ID>()
+    var entries: [SwitcherEntry<ID>] = []
+    for window in recent where !taken.contains(window) {
+        let layout = layouts.first { $0.contains(window) } ?? []
+        let members = recent.filter { layout.contains($0) && !taken.contains($0) }
+        let entry = members.count >= 2 ? members : [window]
+        taken.formUnion(entry)
+        entries.append(SwitcherEntry(members: entry))
+    }
+    return entries
+}
+
+/// The title of a group entry: its apps' names in member order, each app once.
+public func groupTitle(_ appNames: [String]) -> String {
+    var seen = Set<String>()
+    return appNames.filter { seen.insert($0).inserted }.joined(separator: " + ")
+}
+
+/// Fits windows into a thumbnail of at most `box`, keeping where they sit relative to each other.
+/// Frames and the returned places use top-left coordinates. Nothing fits a layout without an area.
+public func fitLayout<ID>(_ windows: [(id: ID, frame: CGRect)], into box: CGSize) -> (size: CGSize, places: [(id: ID, rect: CGRect)]) {
+    guard let first = windows.first?.frame else { return (.zero, []) }
+    let union = windows.dropFirst().reduce(first) { $0.union($1.frame) }
+    guard union.width > 0, union.height > 0, box.width > 0, box.height > 0 else { return (.zero, []) }
+    let scale = min(box.width / union.width, box.height / union.height)
+    let places = windows.map { window in
+        (id: window.id, rect: CGRect(x: (window.frame.minX - union.minX) * scale, y: (window.frame.minY - union.minY) * scale,
+                                     width: window.frame.width * scale, height: window.frame.height * scale))
+    }
+    return (CGSize(width: union.width * scale, height: union.height * scale), places)
+}
+
+/// How many equally sized tiles fit side by side and how many rows fit in `area`, at least one of each.
+public func switcherGrid(area: CGSize, tile: CGSize, padding: CGFloat, spacing: CGFloat) -> (columns: Int, rows: Int) {
+    func fit(_ length: CGFloat, _ size: CGFloat) -> Int { max(1, Int((length - 2 * padding + spacing) / (size + spacing))) }
+    return (fit(area.width, tile.width), fit(area.height, tile.height))
+}
+
+/// What the switcher's keys do. A session starts with a trigger (⌘⇥ for all windows, ⌥ and the key
+/// above ⇥ for the front app's windows) and ends when the user picks, cancels or lets go.
+public struct SwitcherKeys {
+    public enum Mode: Equatable { case all, sameApp }
+    public enum Direction: Equatable { case left, right, up, down }
+
+    public enum Input: Equatable {
+        case trigger(Mode, backwards: Bool)
+        case move(Direction)
+        case pick
+        case click(Int)
+        case cancel
+        case release
+    }
+
+    public enum Outcome: Equatable {
+        case started(Mode, selection: Int)
+        case selected(Int)
+        case picked(Int)
+        case cancelled
+        case ignored
+    }
+
+    public private(set) var mode: Mode?
+    public private(set) var selection = 0
+    public var isActive: Bool { mode != nil }
+
+    public init() {}
+
+    /// `count` is the number of entries now shown; `columns` how many fit in one row. `currentFirst`
+    /// says the first entry is the window the user is in, so a press starts on the second; otherwise,
+    /// for example after clicking the desktop, it starts on the first.
+    public mutating func handle(_ input: Input, count: Int, columns: Int = 1, currentFirst: Bool = true) -> Outcome {
+        guard mode != nil else {
+            guard case .trigger(let newMode, let backwards) = input, count > 0 else { return .ignored }
+            self.mode = newMode
+            selection = backwards ? count - 1 : min(currentFirst ? 1 : 0, count - 1)
+            return .started(newMode, selection: selection)
+        }
+        guard count > 0 else { return end(.cancelled) }
+        selection = min(selection, count - 1)
+        switch input {
+        case .trigger(_, let backwards):
+            selection = (selection + (backwards ? count - 1 : 1)) % count
+            return .selected(selection)
+        case .move(let direction):
+            let step = [Direction.left: -1, .right: 1, .up: -max(1, columns), .down: max(1, columns)][direction]!
+            if (0..<count).contains(selection + step) { selection += step }
+            return .selected(selection)
+        case .click(let index):
+            return (0..<count).contains(index) ? end(.picked(index)) : .ignored
+        case .pick, .release:
+            return end(.picked(selection))
+        case .cancel:
+            return end(.cancelled)
+        }
+    }
+
+    private mutating func end(_ outcome: Outcome) -> Outcome {
+        mode = nil
+        return outcome
+    }
+}

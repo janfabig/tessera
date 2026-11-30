@@ -1,0 +1,221 @@
+import CoreGraphics
+import Testing
+@testable import TesseraCore
+
+@Suite("Remembering which windows were used last")
+struct RecentWindowsTests {
+    @Test("windows come most recently used first")
+    func mostRecentFirst() {
+        var recent = RecentWindows<String>()
+        ["a", "b", "c"].forEach { recent.focus($0) }
+        #expect(recent.ordered(["a", "b", "c"]) == ["c", "b", "a"])
+    }
+
+    @Test("windows never focused follow in the order given, front to back")
+    func unknownWindowsKeepTheirOrder() {
+        var recent = RecentWindows<String>()
+        recent.focus("b")
+        #expect(recent.ordered(["x", "b", "y"]) == ["b", "x", "y"])
+    }
+
+    @Test("windows that are gone are left out")
+    func goneWindowsLeftOut() {
+        var recent = RecentWindows<String>()
+        ["a", "b"].forEach { recent.focus($0) }
+        #expect(recent.ordered(["a"]) == ["a"])
+    }
+
+    @Test("focusing a window again moves it to the front")
+    func refocusMovesToFront() {
+        var recent = RecentWindows<String>()
+        ["a", "b", "a"].forEach { recent.focus($0) }
+        #expect(recent.ordered(["a", "b"]) == ["a", "b"])
+    }
+}
+
+@Suite("Building the switcher's entries")
+struct SwitcherEntriesTests {
+    @Test("without layouts every window is its own entry, in the order given")
+    func singleWindows() {
+        #expect(switcherEntries(["a", "b", "c"], layouts: []).map(\.members) == [["a"], ["b"], ["c"]])
+    }
+
+    @Test("a layout is one entry where its most recently used member stands, led by that member")
+    func layoutIsOneEntry() {
+        let entries = switcherEntries(["a", "b", "c", "d"], layouts: [["d", "b"]])
+        #expect(entries.map(\.members) == [["a"], ["b", "d"], ["c"]])
+    }
+
+    @Test("a layout with only one member in the list is no group")
+    func lonelyMemberStaysSingle() {
+        let entries = switcherEntries(["a", "b"], layouts: [["b", "gone"]])
+        #expect(entries.map(\.members) == [["a"], ["b"]])
+    }
+
+    @Test("two layouts become two entries")
+    func twoLayouts() {
+        let entries = switcherEntries(["a", "b", "c", "d"], layouts: [["a", "c"], ["b", "d"]])
+        #expect(entries.map(\.members) == [["a", "c"], ["b", "d"]])
+    }
+
+    @Test("three windows of a layout are one entry")
+    func threeMembers() {
+        let entries = switcherEntries(["x", "c", "a", "b"], layouts: [["a", "b", "c"]])
+        #expect(entries.map(\.members) == [["x"], ["c", "a", "b"]])
+    }
+}
+
+@Suite("Naming a group entry")
+struct GroupTitleTests {
+    @Test("app names are joined in member order")
+    func joined() {
+        #expect(groupTitle(["Code", "Brave"]) == "Code + Brave")
+    }
+
+    @Test("an app with several members is named once")
+    func sameAppOnce() {
+        #expect(groupTitle(["Ghostty", "Code", "Ghostty"]) == "Ghostty + Code")
+    }
+}
+
+@Suite("Fitting a layout into a thumbnail")
+struct LayoutThumbnailTests {
+    @Test("two halves keep their places and proportions")
+    func twoHalves() {
+        let fitted = fitLayout([("l", CGRect(x: 1470, y: 30, width: 960, height: 1050)),
+                                ("r", CGRect(x: 2430, y: 30, width: 960, height: 1050))],
+                               into: CGSize(width: 300, height: 120))
+        let scale = 120.0 / 1050
+        #expect(abs(fitted.size.height - 120) < 0.001)
+        #expect(abs(fitted.size.width - 1920 * scale) < 0.001)
+        #expect(fitted.places[0].id == "l" && fitted.places[0].rect.minX == 0)
+        #expect(abs(fitted.places[1].rect.minX - 960 * scale) < 0.001)
+    }
+
+    @Test("a wide layout is limited by the width")
+    func wideLayoutLimitedByWidth() {
+        let fitted = fitLayout([("w", CGRect(x: 0, y: 0, width: 3440, height: 1410))], into: CGSize(width: 200, height: 120))
+        #expect(abs(fitted.size.width - 200) < 0.001)
+        #expect(abs(fitted.size.height - 1410 * 200 / 3440) < 0.001)
+    }
+
+    @Test("a window lower on screen is drawn lower in the thumbnail")
+    func topDown() {
+        let fitted = fitLayout([("top", CGRect(x: 0, y: 0, width: 100, height: 50)),
+                                ("bottom", CGRect(x: 0, y: 50, width: 100, height: 50))],
+                               into: CGSize(width: 100, height: 100))
+        #expect(fitted.places[1].rect.minY == 50)
+    }
+
+    @Test("an empty or degenerate layout fits nothing")
+    func degenerate() {
+        #expect(fitLayout([(id: String, frame: CGRect)](), into: CGSize(width: 100, height: 100)).places.isEmpty)
+        #expect(fitLayout([("z", CGRect(x: 0, y: 0, width: 0, height: 10))], into: CGSize(width: 100, height: 100)).places.isEmpty)
+    }
+}
+
+@Suite("Fitting the switcher's grid on a screen")
+struct SwitcherGridTests {
+    @Test("as many tiles per row and rows as fit, with padding and spacing")
+    func fits() {
+        let grid = switcherGrid(area: CGSize(width: 1000, height: 400), tile: CGSize(width: 236, height: 168), padding: 8, spacing: 6)
+        #expect(grid.columns == 4)  // 8 + 4 * 236 + 3 * 6 + 8 = 978
+        #expect(grid.rows == 2)     // 8 + 2 * 168 + 6 + 8 = 358
+    }
+
+    @Test("always at least one tile")
+    func atLeastOne() {
+        let grid = switcherGrid(area: CGSize(width: 100, height: 50), tile: CGSize(width: 236, height: 168), padding: 8, spacing: 6)
+        #expect(grid.columns == 1 && grid.rows == 1)
+    }
+}
+
+@Suite("Handling the switcher's keys")
+struct SwitcherKeysTests {
+    @Test("the first press starts on the previous window, further presses step on and wrap")
+    func stepping() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 3) == .started(.all, selection: 1))
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 3) == .selected(2))
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 3) == .selected(0))
+        #expect(keys.handle(.trigger(.all, backwards: true), count: 3) == .selected(2))
+    }
+
+    @Test("starting backwards selects the last entry")
+    func startBackwards() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.trigger(.all, backwards: true), count: 4) == .started(.all, selection: 3))
+    }
+
+    // Regression, from review: after clicking the desktop or closing an app's last window, the first entry
+    // is the previous window, and preselecting the second skipped it.
+    @Test("when the first entry is not the current window, the first press selects it")
+    func firstIsNotCurrent() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 3, currentFirst: false) == .started(.all, selection: 0))
+    }
+
+    @Test("with one window the first press selects it")
+    func oneWindow() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.trigger(.sameApp, backwards: false), count: 1) == .started(.sameApp, selection: 0))
+    }
+
+    @Test("with no windows nothing starts")
+    func noWindows() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 0) == .ignored)
+        #expect(keys.handle(.release, count: 0) == .ignored)
+    }
+
+    @Test("releasing the modifier picks the selection and ends the session")
+    func releasePicks() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)
+        #expect(keys.handle(.release, count: 3) == .picked(1))
+        #expect(keys.handle(.release, count: 3) == .ignored)
+    }
+
+    @Test("escape cancels without picking")
+    func escapeCancels() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)
+        #expect(keys.handle(.cancel, count: 3) == .cancelled)
+        #expect(keys.handle(.release, count: 3) == .ignored)
+    }
+
+    @Test("arrows move by one or by a row, clamped, and return picks")
+    func arrowsAndReturn() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 7)
+        #expect(keys.handle(.move(.right), count: 7, columns: 3) == .selected(2))
+        #expect(keys.handle(.move(.down), count: 7, columns: 3) == .selected(5))
+        #expect(keys.handle(.move(.down), count: 7, columns: 3) == .selected(5))
+        #expect(keys.handle(.move(.left), count: 7, columns: 3) == .selected(4))
+        #expect(keys.handle(.move(.up), count: 7, columns: 3) == .selected(1))
+        #expect(keys.handle(.pick, count: 7) == .picked(1))
+    }
+
+    @Test("a click picks the clicked entry")
+    func clickPicks() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)
+        #expect(keys.handle(.click(2), count: 3) == .picked(2))
+    }
+
+    @Test("the other shortcut while a session runs steps that session instead of starting a second")
+    func otherTriggerSteps() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)
+        #expect(keys.handle(.trigger(.sameApp, backwards: false), count: 3) == .selected(2))
+    }
+
+    @Test("keys other than triggers do nothing without a session")
+    func idleIgnoresKeys() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.move(.right), count: 3) == .ignored)
+        #expect(keys.handle(.cancel, count: 3) == .ignored)
+        #expect(keys.handle(.click(0), count: 3) == .ignored)
+        #expect(keys.isActive == false)
+    }
+}
