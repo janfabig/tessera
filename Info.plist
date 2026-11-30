@@ -15,10 +15,10 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<!-- No Dock icon and no menu bar: Tessera works in the background. -->
+	<!-- No Dock icon: Tessera works in the background, with an icon in the menu bar. -->
 	<key>LSUIElement</key>
 	<true/>
 </dict>

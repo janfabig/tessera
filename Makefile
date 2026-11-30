@@ -1,6 +1,8 @@
 # The Command Line Tools need the Swift Testing macro plugin path spelled out.
 PLUGINS = /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 APP = dist/Tessera.app
+# Signing with a lasting certificate keeps macOS permissions across rebuilds; without one, ad hoc.
+IDENTITY = $(shell security find-certificate -c "Tessera Code Signing" >/dev/null 2>&1 && echo "Tessera Code Signing" || echo -)
 INSTALL = /Applications/Vibecode
 
 test:
@@ -13,9 +15,9 @@ app:
 	cp .build/release/Tessera $(APP)/Contents/MacOS/
 	cp Info.plist $(APP)/Contents/
 	cp Tessera.icns $(APP)/Contents/Resources/
-	codesign --force --sign - $(APP)
+	codesign --force --sign "$(IDENTITY)" $(APP)
 
-# Replaces the installed app and starts it. A changed build needs Accessibility access again.
+# Replaces the installed app and starts it. An ad hoc signed build needs Accessibility access again.
 run: app
 	pkill -x Tessera || true
 	while pgrep -qx Tessera; do sleep 0.1; done
