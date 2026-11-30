@@ -251,7 +251,9 @@ func start() {
         focusMoved(in: app.processIdentifier)
     }
     center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
-        guard let app = runningApp(note), let observer = observers.removeValue(forKey: app.processIdentifier) else { return }
+        guard let app = runningApp(note) else { return }
+        WindowSwitcher.shared.appTerminated(app.processIdentifier)  // quit from the switcher, or any other way
+        guard let observer = observers.removeValue(forKey: app.processIdentifier) else { return }
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
     }
     if UserDefaults.standard.bool(forKey: WindowSwitcher.enabledKey) { WindowSwitcher.shared.enable() }

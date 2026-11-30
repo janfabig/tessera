@@ -88,6 +88,8 @@ public struct SwitcherKeys {
         case release
         /// Enter on the selected entry, which has this many windows.
         case expand(members: Int)
+        /// Q: quit the selected entry's apps; the switcher stays open.
+        case quit
     }
 
     public enum Outcome: Equatable {
@@ -99,6 +101,8 @@ public struct SwitcherKeys {
         case expanded(selection: Int)
         /// Back from a group to the full list, on the group.
         case collapsed(selection: Int)
+        /// The apps of this entry are to quit.
+        case quit(Int)
         case cancelled
         case ignored
     }
@@ -131,6 +135,8 @@ public struct SwitcherKeys {
             groupSelection = selection
             selection = 0  // the member used last
             return .expanded(selection: 0)
+        case .quit:
+            return .quit(selection)
         case .cancel where groupSelection != nil:
             selection = groupSelection!
             groupSelection = nil
@@ -149,6 +155,13 @@ public struct SwitcherKeys {
         case .cancel:
             return end(.cancelled)
         }
+    }
+
+    /// Entries at these indices of `count` went away, for example because their app quit. The selection
+    /// stays on its entry, or moves to the one after it when it went away itself.
+    public mutating func remove(_ removed: [Int], from count: Int) {
+        let kept = (0..<count).filter { !removed.contains($0) }
+        selection = max(0, min(kept.filter { $0 < selection }.count, kept.count - 1))
     }
 
     private func picked(_ index: Int) -> Outcome {

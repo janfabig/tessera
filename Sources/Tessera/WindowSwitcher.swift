@@ -48,6 +48,10 @@ final class WindowSwitcher {
     private var recentSnapshot = RecentWindows<CGWindowID>()
     private var groupsSnapshot: [Set<CGWindowID>] = []
     private var sameAppKey = Int64(kVK_ISO_Section)
+    /// The key that types "q" in the current layout.
+    private var quitKey = Int64(kVK_ANSI_Q)
+    /// Apps asked to quit that have not yet: their windows are drawn faded.
+    private var quitting = Set<pid_t>()
 
     /// What the main thread does after a key: all it needs is captured under the lock.
     private enum Reaction {
@@ -59,6 +63,8 @@ final class WindowSwitcher {
         case pick([SwitchableWindow])
         /// One window of an opened group: it comes forward without its group.
         case pickAlone(SwitchableWindow)
+        /// Ask these apps to quit, as their own ⌘Q would; an app with unsaved work may ask first.
+        case quit(Set<pid_t>)
         case close
     }
 
@@ -155,8 +161,8 @@ final class WindowSwitcher {
     private func keyDown(_ event: CGEvent) -> Bool {
         releaseIfLetGo(event.flags)  // a release the tap missed while macOS had switched it off
         let code = event.getIntegerValueField(.keyboardEventKeycode)
-        let (active, key) = lock.withLock { (keys.isActive, sameAppKey) }
-        guard let input = input(code, event.flags, active: active, sameAppKey: key) else {
+        let (active, key, quit) = lock.withLock { (keys.isActive, sameAppKey, quitKey) }
+        guard let input = input(code, event.flags, active: active, sameAppKey: key, quitKey: quit) else {
             // While the switcher is open no other key reaches the app underneath: ⌘Q must not quit it.
             // A ⇥ still held after letting go of ⌘ keeps repeating; those repeats must not type either.
             let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
@@ -200,7 +206,7 @@ final class WindowSwitcher {
         if letGo { react(perform(.release)) }
     }
 
-    private func input(_ code: Int64, _ flags: CGEventFlags, active: Bool, sameAppKey: Int64) -> SwitcherKeys.Input? {
+    private func input(_ code: Int64, _ flags: CGEventFlags, active: Bool, sameAppKey: Int64, quitKey: Int64) -> SwitcherKeys.Input? {
         let backwards = flags.contains(.maskShift)
         guard active else {
             if code == kVK_Tab && flags.contains(.maskCommand) && !flags.contains(.maskControl) {
@@ -213,6 +219,7 @@ final class WindowSwitcher {
         }
         switch code {
         case Int64(kVK_Tab), sameAppKey: return .trigger(.all, backwards: backwards)  // steps whichever list is open
+        case quitKey: return .quit
         case Int64(kVK_LeftArrow): return .move(.left)
         case Int64(kVK_RightArrow): return .move(.right)
         case Int64(kVK_UpArrow): return .move(.up)
@@ -281,6 +288,10 @@ final class WindowSwitcher {
                 let window = openGroup![selection]
                 remember(pick: window)
                 return .pickAlone(window)
+            case .quit(let selection):
+                // A group quits all its apps; inside an opened group, only the selected window's app.
+                let windows = openGroup.map { [$0[selection]] } ?? entries[selection]
+                return .quit(Set(windows.map(\.pid)))
             case .cancelled:
                 entries = []
                 openGroup = nil
@@ -289,6 +300,31 @@ final class WindowSwitcher {
                 return nil
             }
         }
+    }
+
+    /// An app quit: while the switcher is open its windows leave the list, and the selection stays on
+    /// the entry it was on, or the one after it. Main thread.
+    func appTerminated(_ pid: pid_t) {
+        let reaction: Reaction? = lock.withLock {
+            quitting.remove(pid)
+            guard keys.isActive, entries.contains(where: { $0.contains { $0.pid == pid } }) else { return nil }
+            func without(_ list: [[SwitchableWindow]]) -> [[SwitchableWindow]] {
+                list.map { $0.filter { $0.pid != pid } }.filter { !$0.isEmpty }
+            }
+            let shown = openGroup.map { $0.map { [$0] } } ?? entries
+            keys.remove(shown.indices.filter { shown[$0].allSatisfy { $0.pid == pid } }, from: shown.count)
+            entries = without(entries)
+            openGroup = openGroup.map { $0.filter { $0.pid != pid } }
+            let level = openGroup.map { $0.map { [$0] } } ?? entries
+            guard !level.isEmpty else {
+                _ = keys.handle(.cancel, count: 0)
+                entries = []
+                openGroup = nil
+                return .close
+            }
+            return .show(entries: level, selection: keys.selection, columns: columns, display: display)
+        }
+        react(reaction)
     }
 
     /// Under the lock: a quick second ⌘⇥ must already see this pick.
@@ -304,14 +340,16 @@ final class WindowSwitcher {
         DispatchQueue.main.async { [self] in
             switch reaction {
             case .start(let session, let entries, let selection, let columns, let display):
-                panel.arrange(entries.map(panelEntry), columns: columns, on: display)
+                let quitting = lock.withLock { self.quitting }
+                panel.arrange(entries.map { panelEntry($0, quitting: quitting) }, columns: columns, on: display)
                 panel.select(selection)
                 // A quick tap switches without the panel flashing up.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in present(session, entries) }
                 forgetClosedWindows()
             case .show(let entries, let selection, let columns, let display):
                 let visible = panel.isVisible
-                panel.arrange(entries.map(panelEntry), columns: columns, on: display)
+                let quitting = lock.withLock { self.quitting }
+                panel.arrange(entries.map { panelEntry($0, quitting: quitting) }, columns: columns, on: display)
                 panel.select(selection)
                 if visible { panel.present() }
             case .select(let selection):
@@ -327,6 +365,17 @@ final class WindowSwitcher {
                 // A group's other windows come forward at once, without waiting for the activation
                 // that Tessera's general raising follows.
                 focus(members[0], with: Array(members.dropFirst()))
+            case .quit(let apps):
+                // Many apps take a second or two to quit, and some ask about unsaved work first. Their
+                // windows fade at once and leave the list once the app has quit (appTerminated); an app
+                // still running after a few seconds is not quitting after all, and comes back to normal.
+                apps.forEach { NSRunningApplication(processIdentifier: $0)?.terminate() }
+                lock.withLock { quitting.formUnion(apps) }
+                showCurrentLevel()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+                    lock.withLock { quitting.subtract(apps) }
+                    showCurrentLevel()
+                }
             case .close:
                 panel.dismiss()
             }
@@ -334,6 +383,14 @@ final class WindowSwitcher {
     }
 
     // MARK: Main thread
+
+    /// Redraws the list now shown, for example after its entries started or stopped quitting.
+    private func showCurrentLevel() {
+        react(lock.withLock {
+            guard keys.isActive else { return nil }
+            return .show(entries: openGroup.map { $0.map { [$0] } } ?? entries, selection: keys.selection, columns: columns, display: display)
+        })
+    }
 
     private func present(_ session: Int, _ entries: [[SwitchableWindow]]) {
         guard lock.withLock({ keys.isActive && self.session == session }) else { return }
@@ -353,14 +410,15 @@ final class WindowSwitcher {
         publishSwitcherSnapshot()
     }
 
-    private func panelEntry(_ members: [SwitchableWindow]) -> PanelEntry {
+    private func panelEntry(_ members: [SwitchableWindow], quitting: Set<pid_t>) -> PanelEntry {
         let apps = members.map { NSRunningApplication(processIdentifier: $0.pid) }
         let names = apps.map { $0?.localizedName ?? "?" }
         let title = members.count == 1 ? (members[0].title.isEmpty ? names[0] : members[0].title) : groupTitle(names)
         var seen = Set<pid_t>()
         let icons = zip(members, apps).compactMap { member, app in seen.insert(member.pid).inserted ? app?.icon : nil }
         return PanelEntry(title: title, icons: icons,
-                          windows: zip(members, apps).map { ($0.number, $0.frame, $0.visible, $1?.icon) })
+                          windows: zip(members, apps).map { ($0.number, $0.frame, $0.visible, $1?.icon) },
+                          quitting: members.allSatisfy { quitting.contains($0.pid) })
     }
 
     private func setNativeSwitcher(enabled: Bool) {
@@ -372,7 +430,12 @@ final class WindowSwitcher {
     /// key above ⇥ sends the ISO code (^ on German), otherwise the backtick key's code.
     private func updateSameAppKey() {
         let key = Int64(character(forKeyCode: kVK_ANSI_Grave) == "<" ? kVK_ISO_Section : kVK_ANSI_Grave)
-        lock.withLock { sameAppKey = key }
+        // Q is where the layout puts it: on a French keyboard, for example, where A is on a US one.
+        let quit = Int64((0..<128).first { character(forKeyCode: $0) == "q" } ?? kVK_ANSI_Q)
+        lock.withLock {
+            sameAppKey = key
+            quitKey = quit
+        }
         if layoutObserver == nil {
             layoutObserver = DistributedNotificationCenter.default().addObserver(
                 forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main

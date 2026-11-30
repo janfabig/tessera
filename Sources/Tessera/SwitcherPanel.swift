@@ -9,6 +9,8 @@ struct PanelEntry {
     /// Last used first. `pictured` is false for windows without a live picture, such as minimized ones;
     /// those show their app's `icon` instead.
     let windows: [(number: CGWindowID, frame: CGRect, pictured: Bool, icon: NSImage?)]
+    /// Its apps were asked to quit and have not yet: drawn faded until they go or turn out to stay.
+    var quitting = false
 }
 
 /// The switcher's floating panel. It never takes focus, so the app the user is in stays active until
@@ -115,6 +117,7 @@ final class TileView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
         wantsLayer = true
         layer?.cornerRadius = 10
+        alphaValue = entry.quitting ? 0.35 : 1
 
         let box = SwitcherPanel.thumbnailBox
         pictureArea.frame = CGRect(x: Self.padding, y: Self.padding + 20 + Self.padding, width: width - 2 * Self.padding, height: box.height)

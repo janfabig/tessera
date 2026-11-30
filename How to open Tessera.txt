@@ -86,6 +86,8 @@ window and no Dock icon, only a small icon of nine squares in the menu bar.
    - On a group, press Return (Cmd still held) to see its windows one by
      one. Picking one there brings only that window forward; Esc goes back
      to all windows.
+   - Q (Cmd still held) quits the selected app, or all apps of a group.
+     The switcher stays open.
 
    The pictures need Screen Recording: macOS asks when you tick the item.
    Without it, Tessera shows app icons. Untick the item to hand Cmd-Tab

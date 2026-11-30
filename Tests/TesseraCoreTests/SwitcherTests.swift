@@ -254,6 +254,35 @@ struct SwitcherKeysTests {
         #expect(keys.handle(.click(1), count: 3) == .pickedMember(1))
     }
 
+    @Test("Q asks to quit the selected entry's apps and keeps the switcher open")
+    func quitKeepsSession() {
+        var keys = SwitcherKeys()
+        #expect(keys.handle(.quit, count: 3) == .ignored)
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)
+        #expect(keys.handle(.quit, count: 3) == .quit(1))
+        #expect(keys.isActive)
+    }
+
+    @Test("when entries go away, the selection stays on the entry after the removed one")
+    func reselectAfterRemoval() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 5)
+        _ = keys.handle(.move(.right), count: 5)
+        _ = keys.handle(.move(.right), count: 5)  // on entry 3
+        // Entries 1 and 3 belonged to the quit app: entry 4 is now at index 2.
+        keys.remove([1, 3], from: 5)
+        #expect(keys.selection == 2)
+        #expect(keys.handle(.release, count: 3) == .picked(2))
+    }
+
+    @Test("when the last entries go away, the selection moves to the new last one")
+    func reselectAtEnd() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: true), count: 3)  // on entry 2
+        keys.remove([2], from: 3)
+        #expect(keys.selection == 1)
+    }
+
     @Test("a new session starts in the full list")
     func newSessionNotInGroup() {
         var keys = SwitcherKeys()

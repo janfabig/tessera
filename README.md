@@ -63,6 +63,7 @@ it again). Until then the switcher shows app icons.
 | Tab, Shift-Tab, arrow keys | Move through the list while holding Cmd (or Option). |
 | Let go of Cmd (or Option), or click | Switch to the selected window. A group brings all its windows forward. |
 | Return, on a group | Show the group's windows one by one. Picking one there brings only that window forward. |
+| Q | Quit the selected app, or all apps of a selected group. The switcher stays open: the app's windows fade, and leave the list once it has quit. If it is still running a few seconds later, for example because it asks about unsaved work, they turn back to normal. |
 | Esc | Back from a group to all windows, or close the switcher. |
 
 While the switcher is on, macOS's own Cmd-Tab is turned off, so it cannot appear in password fields
