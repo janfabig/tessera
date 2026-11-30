@@ -52,7 +52,8 @@ window and no Dock icon, only a small icon of nine squares in the menu bar.
      half. They form a group as soon as you place them.
    - Switch to any of them: the others come forward with it.
    - Drag one of them away: it leaves the group.
-   - Groups are per display. Tessera forgets them when it quits.
+   - Groups are per display. Tessera keeps them until you log out, restart
+     the Mac or change your displays.
 
 
 5. The menu
