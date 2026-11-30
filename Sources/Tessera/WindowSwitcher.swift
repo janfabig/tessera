@@ -36,7 +36,10 @@ final class WindowSwitcher {
     private var keys = SwitcherKeys()
     /// Each entry's windows, last used first.
     private var entries: [[SwitchableWindow]] = []
+    /// The windows of the group opened with Enter, shown one by one; nil in the full list.
+    private var openGroup: [SwitchableWindow]?
     private var columns = 1
+    private var display = CGMainDisplayID()
     private var sessionModifier: CGEventFlags = []
     private var session = 0
     /// Keys whose press was swallowed: their release is swallowed too, so no app sees half a keystroke.
@@ -49,9 +52,13 @@ final class WindowSwitcher {
     /// What the main thread does after a key: all it needs is captured under the lock.
     private enum Reaction {
         case start(session: Int, entries: [[SwitchableWindow]], selection: Int, columns: Int, display: CGDirectDisplayID)
+        /// A level changed: into a group or back to the full list.
+        case show(entries: [[SwitchableWindow]], selection: Int, columns: Int, display: CGDirectDisplayID)
         case select(Int)
         /// The entry's windows, the one to focus first.
         case pick([SwitchableWindow])
+        /// One window of an opened group: it comes forward without its group.
+        case pickAlone(SwitchableWindow)
         case close
     }
 
@@ -167,7 +174,9 @@ final class WindowSwitcher {
                 let outcome = keys.handle(input, count: built.entries.count, columns: built.columns, currentFirst: built.currentFirst)
                 guard case .started(_, let selection) = outcome else { return nil }
                 entries = built.entries
+                openGroup = nil
                 columns = built.columns
+                display = built.display
                 sessionModifier = mode == .all ? .maskCommand : .maskAlternate
                 session += 1
                 swallowed.insert(code)
@@ -209,7 +218,7 @@ final class WindowSwitcher {
         case Int64(kVK_UpArrow): return .move(.up)
         case Int64(kVK_DownArrow): return .move(.down)
         case Int64(kVK_Escape): return .cancel
-        case Int64(kVK_Return), Int64(kVK_ANSI_KeypadEnter): return .pick
+        case Int64(kVK_Return), Int64(kVK_ANSI_KeypadEnter): return .expand(members: 0)  // the count is filled in under the lock
         default: return nil
         }
     }
@@ -249,22 +258,45 @@ final class WindowSwitcher {
     /// Applies a key to the session and captures what the main thread must do.
     private func perform(_ input: SwitcherKeys.Input) -> Reaction? {
         lock.withLock {
-            switch keys.handle(input, count: entries.count, columns: columns) {
+            var input = input
+            let selected = keys.selection
+            if case .expand = input {
+                // Enter opens only a group, and only from the full list.
+                input = .expand(members: openGroup == nil && entries.indices.contains(selected) ? entries[selected].count : 1)
+            }
+            switch keys.handle(input, count: openGroup?.count ?? entries.count, columns: columns) {
             case .selected(let selection):
                 return .select(selection)
+            case .expanded(let selection):
+                openGroup = entries[selected]
+                return .show(entries: openGroup!.map { [$0] }, selection: selection, columns: columns, display: display)
+            case .collapsed(let selection):
+                openGroup = nil
+                return .show(entries: entries, selection: selection, columns: columns, display: display)
             case .picked(let selection):
                 let members = entries[selection]
-                recentSnapshot.focus(members[0].number)
-                lastPick = (members[0].number, ProcessInfo.processInfo.systemUptime)
-                entries = []
+                remember(pick: members[0])
                 return .pick(members)
+            case .pickedMember(let selection):
+                let window = openGroup![selection]
+                remember(pick: window)
+                return .pickAlone(window)
             case .cancelled:
                 entries = []
+                openGroup = nil
                 return .close
             case .started, .ignored:
                 return nil
             }
         }
+    }
+
+    /// Under the lock: a quick second ⌘⇥ must already see this pick.
+    private func remember(pick window: SwitchableWindow) {
+        recentSnapshot.focus(window.number)
+        lastPick = (window.number, ProcessInfo.processInfo.systemUptime)
+        entries = []
+        openGroup = nil
     }
 
     private func react(_ reaction: Reaction?) {
@@ -277,8 +309,18 @@ final class WindowSwitcher {
                 // A quick tap switches without the panel flashing up.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in present(session, entries) }
                 forgetClosedWindows()
+            case .show(let entries, let selection, let columns, let display):
+                let visible = panel.isVisible
+                panel.arrange(entries.map(panelEntry), columns: columns, on: display)
+                panel.select(selection)
+                if visible { panel.present() }
             case .select(let selection):
                 panel.select(selection)
+            case .pickAlone(let window):
+                panel.dismiss()
+                noteUse(window.number)
+                pickedAlone(window.number)
+                focus(window)
             case .pick(let members):
                 panel.dismiss()
                 noteUse(members[0].number)

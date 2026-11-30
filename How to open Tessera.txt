@@ -82,6 +82,9 @@ window and no Dock icon, only a small icon of nine squares in the menu bar.
      front app's windows.
    - Windows you tiled together are one entry, pictured as they sit on
      screen; picking it brings them all forward.
+   - On a group, press Return (Cmd still held) to see its windows one by
+     one. Picking one there brings only that window forward; Esc goes back
+     to all windows.
 
    The pictures need Screen Recording: macOS asks when you tick the item.
    Without it, Tessera shows app icons. Untick the item to hand Cmd-Tab

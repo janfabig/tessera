@@ -210,6 +210,61 @@ struct SwitcherKeysTests {
         #expect(keys.handle(.trigger(.sameApp, backwards: false), count: 3) == .selected(2))
     }
 
+    @Test("enter on a group opens its windows, starting on the member used last")
+    func enterOpensGroup() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        #expect(keys.handle(.expand(members: 3), count: 4) == .expanded(selection: 0))
+        #expect(keys.inGroup)
+        #expect(keys.handle(.trigger(.all, backwards: false), count: 3) == .selected(1))
+    }
+
+    @Test("enter on a single window, or inside a group, does nothing")
+    func enterOnSingle() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        #expect(keys.handle(.expand(members: 1), count: 4) == .ignored)
+        #expect(!keys.inGroup)
+        _ = keys.handle(.expand(members: 2), count: 4)
+        #expect(keys.handle(.expand(members: 1), count: 2) == .ignored)
+    }
+
+    @Test("escape in a group goes back to the group in the full list, a second escape closes")
+    func escapeGoesBack() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        _ = keys.handle(.move(.right), count: 4)
+        _ = keys.handle(.expand(members: 2), count: 4)
+        _ = keys.handle(.move(.right), count: 2)
+        #expect(keys.handle(.cancel, count: 2) == .collapsed(selection: 2))
+        #expect(!keys.inGroup && keys.isActive)
+        #expect(keys.handle(.cancel, count: 4) == .cancelled)
+    }
+
+    @Test("letting go or clicking inside a group picks one of its windows")
+    func pickMember() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        _ = keys.handle(.expand(members: 3), count: 4)
+        _ = keys.handle(.trigger(.all, backwards: true), count: 3)
+        #expect(keys.handle(.release, count: 3) == .pickedMember(2))
+        #expect(!keys.isActive && !keys.inGroup)
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        _ = keys.handle(.expand(members: 3), count: 4)
+        #expect(keys.handle(.click(1), count: 3) == .pickedMember(1))
+    }
+
+    @Test("a new session starts in the full list")
+    func newSessionNotInGroup() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        _ = keys.handle(.expand(members: 2), count: 4)
+        _ = keys.handle(.cancel, count: 2)
+        _ = keys.handle(.cancel, count: 4)
+        _ = keys.handle(.trigger(.all, backwards: false), count: 4)
+        #expect(!keys.inGroup)
+    }
+
     @Test("keys other than triggers do nothing without a session")
     func idleIgnoresKeys() {
         var keys = SwitcherKeys()

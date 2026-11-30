@@ -179,6 +179,14 @@ func noteUse(_ window: CGWindowID) {
     publishSwitcherSnapshot()
 }
 
+/// A window picked alone from an opened group in the switcher: for this switch its group stays where it is.
+var aloneUntil: (window: CGWindowID, until: Date)?
+
+func pickedAlone(_ window: CGWindowID) {
+    // Long enough for the activation and the app's focus report, both of which reach focusMoved.
+    aloneUntil = (window, Date().addingTimeInterval(1.5))
+}
+
 /// Hands the order of use and the remembered layouts to the switcher's key thread.
 func publishSwitcherSnapshot() {
     WindowSwitcher.shared.publish(recent: recent, groups: paused ? [] : layouts.standing)
@@ -200,6 +208,10 @@ func focusMoved(in pid: pid_t) {
     if observation?.isValid == true { observation?.fire() }
     let windows = allWindows()
     guard let picked = windows.first(where: { CFEqual($0.element, focused) }) else { return }
+    if let alone = aloneUntil, alone.window == picked.number, Date() < alone.until {
+        observeSoon()
+        return
+    }
     let partners = layouts.partners(of: picked.number)
     let raised = windowsToRaise(
         picked: picked.number, windows: windows.map { ($0.number, $0.frame) }, displays: displayBounds(), partners: partners, taken: layouts.grouped(among: Set(windows.map(\.number)))

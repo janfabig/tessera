@@ -73,7 +73,8 @@ public func switcherGrid(area: CGSize, tile: CGSize, padding: CGFloat, spacing: 
 }
 
 /// What the switcher's keys do. A session starts with a trigger (⌘⇥ for all windows, ⌥ and the key
-/// above ⇥ for the front app's windows) and ends when the user picks, cancels or lets go.
+/// above ⇥ for the front app's windows) and ends when the user picks, cancels or lets go. Enter on a
+/// group opens a second level with the group's windows one by one; escape goes back from there.
 public struct SwitcherKeys {
     public enum Mode: Equatable { case all, sameApp }
     public enum Direction: Equatable { case left, right, up, down }
@@ -85,35 +86,55 @@ public struct SwitcherKeys {
         case click(Int)
         case cancel
         case release
+        /// Enter on the selected entry, which has this many windows.
+        case expand(members: Int)
     }
 
     public enum Outcome: Equatable {
         case started(Mode, selection: Int)
         case selected(Int)
         case picked(Int)
+        /// One window of the opened group was picked.
+        case pickedMember(Int)
+        case expanded(selection: Int)
+        /// Back from a group to the full list, on the group.
+        case collapsed(selection: Int)
         case cancelled
         case ignored
     }
 
     public private(set) var mode: Mode?
     public private(set) var selection = 0
+    /// Where the opened group stands in the full list; nil in the full list.
+    private var groupSelection: Int?
     public var isActive: Bool { mode != nil }
+    public var inGroup: Bool { groupSelection != nil }
 
     public init() {}
 
-    /// `count` is the number of entries now shown; `columns` how many fit in one row. `currentFirst`
-    /// says the first entry is the window the user is in, so a press starts on the second; otherwise,
-    /// for example after clicking the desktop, it starts on the first.
+    /// `count` is the number of entries now shown, in the opened group its windows; `columns` how many
+    /// fit in one row. `currentFirst` says the first entry is the window the user is in, so a press starts
+    /// on the second; otherwise, for example after clicking the desktop, it starts on the first.
     public mutating func handle(_ input: Input, count: Int, columns: Int = 1, currentFirst: Bool = true) -> Outcome {
         guard mode != nil else {
             guard case .trigger(let newMode, let backwards) = input, count > 0 else { return .ignored }
             self.mode = newMode
+            groupSelection = nil
             selection = backwards ? count - 1 : min(currentFirst ? 1 : 0, count - 1)
             return .started(newMode, selection: selection)
         }
         guard count > 0 else { return end(.cancelled) }
         selection = min(selection, count - 1)
         switch input {
+        case .expand(let members):
+            guard groupSelection == nil, members >= 2 else { return .ignored }
+            groupSelection = selection
+            selection = 0  // the member used last
+            return .expanded(selection: 0)
+        case .cancel where groupSelection != nil:
+            selection = groupSelection!
+            groupSelection = nil
+            return .collapsed(selection: selection)
         case .trigger(_, let backwards):
             selection = (selection + (backwards ? count - 1 : 1)) % count
             return .selected(selection)
@@ -122,16 +143,21 @@ public struct SwitcherKeys {
             if (0..<count).contains(selection + step) { selection += step }
             return .selected(selection)
         case .click(let index):
-            return (0..<count).contains(index) ? end(.picked(index)) : .ignored
+            return (0..<count).contains(index) ? end(picked(index)) : .ignored
         case .pick, .release:
-            return end(.picked(selection))
+            return end(picked(selection))
         case .cancel:
             return end(.cancelled)
         }
     }
 
+    private func picked(_ index: Int) -> Outcome {
+        groupSelection == nil ? .picked(index) : .pickedMember(index)
+    }
+
     private mutating func end(_ outcome: Outcome) -> Outcome {
         mode = nil
+        groupSelection = nil
         return outcome
     }
 }
