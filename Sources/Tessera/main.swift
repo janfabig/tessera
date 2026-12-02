@@ -31,8 +31,18 @@ func frameOf(_ window: AXUIElement) -> CGRect? {
     return frame
 }
 
+/// An app's focused window, asking with a short timeout and skipping apps that recently did not answer.
 func focusedWindow(of pid: pid_t) -> AXUIElement? {
-    attribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+    guard !busyApps.isBusy(pid) else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    var value: CFTypeRef?
+    let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
+    busyApps.record(pid, result)
+    guard result == .success, let value else { return nil }
+    let window = value as! AXUIElement
+    AXUIElementSetMessagingTimeout(window, 0.25)
+    return window
 }
 
 func owner(of element: AXUIElement) -> pid_t {
@@ -62,34 +72,40 @@ func displayBounds() -> [CGRect] {
     return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
 }
 
-func windowsOf(pid: pid_t) -> [(element: AXUIElement, frame: CGRect)] {
-    guard let windows = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-    return windows.compactMap { window in
-        guard attribute(window, kAXRoleAttribute) as? String == kAXWindowRole as String,
-              attribute(window, kAXMinimizedAttribute) as? Bool != true,
-              let frame = frameOf(window) else { return nil }
-        return (window, frame)
-    }
-}
-
 /// On-screen windows of all visible regular apps, backmost first. Windows the window server does not
-/// list as on screen, such as those on another Space, are left out so they are never raised.
+/// list as on screen, such as those on another Space, are left out so they are never raised. Being on
+/// screen is what counts: an app restored from the Dock still reports its window as minimized for a moment.
 func allWindows() -> [Window] {
     let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         as? [[String: Any]] ?? []
     // Normal-level windows only: a raise cannot lift a tile above an always-on-top window.
-    let frontToBack = onScreen.filter { $0[kCGWindowLayer as String] as? Int == 0 }
-        .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+    let normal = onScreen.filter { $0[kCGWindowLayer as String] as? Int == 0 }
+    let depth = Dictionary(normal.enumerated().compactMap { index, info in
+        (info[kCGWindowNumber as String] as? CGWindowID).map { ($0, index) }
+    }) { first, _ in first }
+    // The window server's own bounds stand in when an app does not answer for a frame in time: a window
+    // left out of a look would count as gone.
+    let bounds = Dictionary(normal.compactMap { info -> (CGWindowID, CGRect)? in
+        guard let number = info[kCGWindowNumber as String] as? CGWindowID,
+              let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+        return (number, rect)
+    }) { first, _ in first }
     return NSWorkspace.shared.runningApplications
         .filter { $0.activationPolicy == .regular && !$0.isHidden }
-        .flatMap { windowsOf(pid: $0.processIdentifier) }
-        .compactMap { window -> (element: AXUIElement, frame: CGRect, number: CGWindowID, depth: Int)? in
-            var number: CGWindowID = 0
-            _ = _AXUIElementGetWindow(window.element, &number)
-            return frontToBack.firstIndex(of: number).map { (window.element, window.frame, number, $0) }
+        .flatMap { app in
+            axWindows(of: app.processIdentifier).compactMap { window -> (window: Window, depth: Int)? in
+                var number: CGWindowID = 0
+                guard _AXUIElementGetWindow(window, &number) == .success, let rank = depth[number],
+                      !busyApps.isBusy(app.processIdentifier),
+                      (windowAttribute(window, kAXRoleAttribute, of: app.processIdentifier) as? String)
+                          .map({ $0 == kAXWindowRole as String }) ?? true,
+                      let frame = frameOf(window) ?? bounds[number] else { return nil }
+                return ((window, frame, number), rank)
+            }
         }
         .sorted { $0.depth > $1.depth }
-        .map { ($0.element, $0.frame, $0.number) }
+        .map(\.window)
 }
 
 /// The login session window numbers belong to: they start over after a reboot or a new login, so saved
@@ -146,13 +162,17 @@ func attach(_ pid: pid_t) {
     guard observers[pid] == nil else { return }
     var observer: AXObserver?
     let callback: AXObserverCallback = { _, element, notification, _ in
-        guard notification as String == kAXFocusedWindowChangedNotification else {
+        let restored = notification as String == kAXWindowDeminiaturizedNotification
+        guard notification as String == kAXFocusedWindowChangedNotification || restored else {
             observeSoon()  // a window was moved or resized, for example snapped into a layout
             return
         }
         let pid = owner(of: element)
         // Raising a background window makes its app report a focus change; following it would loop.
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        // A window back from the Dock in the app already in front comes with no activation, and may be
+        // the window handled last; it is still a switch to it.
+        if restored { lastFocused = nil }
         noteFocus(in: pid)
         focusMoved(in: pid)
     }
@@ -160,7 +180,7 @@ func attach(_ pid: pid_t) {
     guard AXObserverCreate(pid, callback, &observer) == .success, let observer,
           AXObserverAddNotification(observer, app, kAXFocusedWindowChangedNotification as CFString, nil) == .success
     else { return }  // retried on the app's next activation
-    for change in [kAXWindowMovedNotification, kAXWindowResizedNotification] {
+    for change in [kAXWindowMovedNotification, kAXWindowResizedNotification, kAXWindowDeminiaturizedNotification] {
         AXObserverAddNotification(observer, app, change as CFString, nil)
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
@@ -175,6 +195,7 @@ func noteFocus(in pid: pid_t) {
 }
 
 func noteUse(_ window: CGWindowID) {
+    WindowSwitcher.shared.noteFocus(on: window)
     recent.focus(window)
     publishSwitcherSnapshot()
 }
@@ -326,7 +347,7 @@ final class Menu: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        WindowSwitcher.shared.restoreNativeSwitcher()
+        giveBackNativeSwitcher()
     }
 
     @objc func hideIcon() {
@@ -367,15 +388,32 @@ app.delegate = menu
 
 // Quitting from Activity Monitor or with pkill skips applicationWillTerminate; macOS's own ⌘⇥ must
 // still come back, or it does nothing until Tessera runs again.
+// Handled off the main thread: a main thread waiting on a hung app must not hold up giving ⌘⇥ back.
+let signalQueue = DispatchQueue(label: "Tessera.signals")
 let quitSignals = [SIGTERM, SIGINT, SIGHUP].map { number in
     signal(number, SIG_IGN)
-    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: signalQueue)
     source.setEventHandler {
-        WindowSwitcher.shared.restoreNativeSwitcher()
+        giveBackNativeSwitcher()
         exit(0)
     }
     source.resume()
     return source
+}
+
+// Tessera may have stopped without giving ⌘⇥ back (a forced quit, a crash). Every start gives it back
+// first; turning the switcher on takes it over again. This also sets up the saved state before the crash
+// handlers below could be the first to read it.
+giveBackNativeSwitcher()
+
+// A crash would leave ⌘⇥ off for the whole login session. Best effort: give it back, then crash as
+// before. A forced quit (kill -9) cannot be caught; the next start gives it back instead, above.
+for number in [SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT] {
+    signal(number) { number in
+        giveBackNativeSwitcherAfterCrash()
+        signal(number, SIG_DFL)
+        raise(number)
+    }
 }
 
 // macOS shows its own Accessibility prompt; Tessera starts as soon as access is granted, no restart needed.

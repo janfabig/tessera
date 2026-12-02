@@ -303,3 +303,51 @@ struct SwitcherKeysTests {
         #expect(keys.isActive == false)
     }
 }
+
+@Suite("Keys held down")
+struct KeyRepeatTests {
+    // Regression, from AltTab's history: holding Q quit the next app once the first had quit.
+    @Test("only stepping repeats while a key is held; quitting, going back and opening do not")
+    func onlySteppingRepeats() {
+        #expect(SwitcherKeys.Input.trigger(.all, backwards: false).repeatsWhenHeld)
+        #expect(SwitcherKeys.Input.move(.right).repeatsWhenHeld)
+        #expect(!SwitcherKeys.Input.quit.repeatsWhenHeld)
+        #expect(!SwitcherKeys.Input.cancel.repeatsWhenHeld)
+        #expect(!SwitcherKeys.Input.expand(members: 0).repeatsWhenHeld)
+        #expect(!SwitcherKeys.Input.pick.repeatsWhenHeld)
+    }
+}
+
+@Suite("Skipping apps that do not answer")
+struct BusyAppsTests {
+    @Test("an app that timed out is skipped for two seconds")
+    func skippedForAWhile() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100)
+        #expect(busy.isBusy(7, at: 101.9))
+        #expect(!busy.isBusy(7, at: 102.1))
+        #expect(!busy.isBusy(8, at: 101))
+    }
+
+    @Test("an app that keeps timing out is skipped longer each time, up to ten seconds")
+    func backsOff() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100)        // 2 s
+        busy.markBusy(7, at: 102.5)      // 4 s
+        #expect(busy.isBusy(7, at: 106.4))
+        busy.markBusy(7, at: 107)        // 8 s
+        busy.markBusy(7, at: 115.5)      // capped at 10 s
+        #expect(busy.isBusy(7, at: 125.4))
+        #expect(!busy.isBusy(7, at: 125.6))
+    }
+
+    @Test("an app that answers again starts over")
+    func answeringResets() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100)
+        busy.markBusy(7, at: 103)
+        busy.markResponsive(7)
+        busy.markBusy(7, at: 110)
+        #expect(!busy.isBusy(7, at: 112.1))
+    }
+}

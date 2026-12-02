@@ -6,7 +6,45 @@ import TesseraCore
 // login session. 1 and 2 are ⌘⇥ and ⇧⌘⇥, macOS's app switcher.
 @_silgen_name("CGSSetSymbolicHotKeyEnabled")
 private func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int32, _ isEnabled: Bool) -> CGError
+@_silgen_name("CGSIsSymbolicHotKeyEnabled")
+private func CGSIsSymbolicHotKeyEnabled(_ hotKey: Int32) -> Bool
 private let nativeSwitcherHotKeys: [Int32] = [1, 2]
+
+/// macOS's own ⌘⇥ as it was before Tessera took it over; nil while Tessera has not. Kept in the
+/// preferences too, so a start after a crash or a forced quit can give it back. The setting lasts only
+/// for a login session, so a saved state from another session is dropped.
+private var nativeSwitcherBefore: [Bool]? = {
+    guard let saved = UserDefaults.standard.dictionary(forKey: "nativeSwitcherBefore") else { return nil }
+    guard saved["session"] as? String == sessionMarker() else {
+        UserDefaults.standard.removeObject(forKey: "nativeSwitcherBefore")
+        return nil
+    }
+    return saved["state"] as? [Bool]
+}()
+
+/// Gives ⌘⇥ back to macOS exactly as it was: another switcher such as AltTab may have had it off.
+/// Safe to call from any thread and, best effort, from a crash handler.
+func giveBackNativeSwitcher() {
+    guard let before = nativeSwitcherBefore else { return }
+    for (hotKey, enabled) in zip(nativeSwitcherHotKeys, before) { _ = CGSSetSymbolicHotKeyEnabled(hotKey, enabled) }
+    nativeSwitcherBefore = nil
+    UserDefaults.standard.removeObject(forKey: "nativeSwitcherBefore")
+}
+
+/// For a crash handler: only the window-server calls, nothing that could wait on a lock the crash holds.
+/// The saved state stays, so the next start gives ⌘⇥ back again.
+func giveBackNativeSwitcherAfterCrash() {
+    guard let before = nativeSwitcherBefore else { return }
+    for (hotKey, enabled) in zip(nativeSwitcherHotKeys, before) { _ = CGSSetSymbolicHotKeyEnabled(hotKey, enabled) }
+}
+
+private func takeOverNativeSwitcher() {
+    if nativeSwitcherBefore == nil {
+        nativeSwitcherBefore = nativeSwitcherHotKeys.map(CGSIsSymbolicHotKeyEnabled)
+        UserDefaults.standard.set(["session": sessionMarker(), "state": nativeSwitcherBefore!], forKey: "nativeSwitcherBefore")
+    }
+    nativeSwitcherHotKeys.forEach { _ = CGSSetSymbolicHotKeyEnabled($0, false) }
+}
 
 /// ⌘⇥ switches between all windows, ⌥ and the key above ⇥ between the front app's windows.
 ///
@@ -20,6 +58,10 @@ final class WindowSwitcher {
 
     // Main thread only.
     private var tap: CFMachPort?
+    private var hotKeys: [EventHotKeyRef] = []
+    private var releaseCheck: Timer?
+    /// Builds a session's list off the key thread: an app that answers slowly must not hold up typing.
+    private let builder = DispatchQueue(label: "Tessera.switcher.build", qos: .userInteractive)
     private lazy var panel: SwitcherPanel = {
         let panel = SwitcherPanel()
         panel.onClick = { [unowned self] index in react(perform(.click(index))) }
@@ -34,6 +76,13 @@ final class WindowSwitcher {
     /// as the window the user is in, though macOS still reports the old one for a moment.
     private var lastPick: (window: CGWindowID, at: TimeInterval)?
     private var keys = SwitcherKeys()
+    /// A ⌘⇥ whose list is still being built, with the keys pressed meanwhile; nil otherwise.
+    private var pending: [SwitcherKeys.Input]?
+    /// The modifier was let go while the list was being built: the session will end as soon as it opens,
+    /// so later keys are the user's typing again, not switcher keys.
+    private var pendingReleased = false
+    /// Open to keys: a session, or one being built that has not been let go. Under the lock.
+    private var takesKeys: Bool { keys.isActive || (pending != nil && !pendingReleased) }
     /// Each entry's windows, last used first.
     private var entries: [[SwitchableWindow]] = []
     /// The windows of the group opened with Enter, shown one by one; nil in the full list.
@@ -93,10 +142,11 @@ final class WindowSwitcher {
         thread.qualityOfService = .userInteractive
         thread.start()
         // In password fields macOS hides keys from taps, and its own switcher would show instead.
-        setNativeSwitcher(enabled: false)
+        takeOverNativeSwitcher()
+        registerHotKeys()
         Thumbnails.requestAccess()
         Thumbnails.refresh(switchableWindows().filter(\.visible).map { ($0.number, $0.frame) },
-                           maxPoints: SwitcherPanel.thumbnailBox) { _ in }
+                           maxPoints: SwitcherPanel.thumbnailBox) { [weak self] in self?.panel.refresh($0) }
         return true
     }
 
@@ -112,17 +162,23 @@ final class WindowSwitcher {
             if let tapRunLoop { CFRunLoopStop(tapRunLoop) }
             tapRunLoop = nil
             if keys.isActive { _ = keys.handle(.cancel, count: entries.count) }
+            pending = nil
             entries = []
             swallowed = []
             session += 1
         }
         panel.dismiss()
-        setNativeSwitcher(enabled: true)
+        hotKeys.forEach { UnregisterEventHotKey($0) }
+        hotKeys = []
+        giveBackNativeSwitcher()
     }
 
-    /// Gives ⌘⇥ back to macOS when Tessera quits; without it, ⌘⇥ would do nothing until Tessera runs again.
-    func restoreNativeSwitcher() {
-        if enabled { setNativeSwitcher(enabled: true) }
+    /// A window got focus: a pick still counted as the current window is stale once another window took
+    /// over, except for the first moments, in which the window left behind may still report its focus.
+    func noteFocus(on window: CGWindowID) {
+        lock.withLock {
+            if let pick = lastPick, pick.window != window, ProcessInfo.processInfo.systemUptime - pick.at > 0.15 { lastPick = nil }
+        }
     }
 
     /// The main thread hands over what the tap thread needs to order and group entries.
@@ -161,48 +217,90 @@ final class WindowSwitcher {
     private func keyDown(_ event: CGEvent) -> Bool {
         releaseIfLetGo(event.flags)  // a release the tap missed while macOS had switched it off
         let code = event.getIntegerValueField(.keyboardEventKeycode)
-        let (active, key, quit) = lock.withLock { (keys.isActive, sameAppKey, quitKey) }
-        guard let input = input(code, event.flags, active: active, sameAppKey: key, quitKey: quit) else {
+        let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let (open, key, quit) = lock.withLock { (takesKeys, sameAppKey, quitKey) }
+        guard let input = input(code, event.flags, active: open, sameAppKey: key, quitKey: quit) else {
             // While the switcher is open no other key reaches the app underneath: ⌘Q must not quit it.
             // A ⇥ still held after letting go of ⌘ keeps repeating; those repeats must not type either.
-            let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             return lock.withLock {
-                let swallow = keys.isActive || (repeating && swallowed.contains(code))
+                let swallow = takesKeys || (repeating && swallowed.contains(code))
                 if swallow { swallowed.insert(code) } else { swallowed.remove(code) }
                 return swallow
             }
         }
-        if case .trigger(let mode, _) = input, !active {
-            let built = build(mode)  // Accessibility calls, outside the lock
-            let reaction: Reaction? = lock.withLock {
-                // Unticked while the list was being built: nothing could ever close a session now.
-                guard activeTap != nil, !keys.isActive else { return nil }
-                let outcome = keys.handle(input, count: built.entries.count, columns: built.columns, currentFirst: built.currentFirst)
-                guard case .started(_, let selection) = outcome else { return nil }
-                entries = built.entries
-                openGroup = nil
-                columns = built.columns
-                display = built.display
-                sessionModifier = mode == .all ? .maskCommand : .maskAlternate
-                session += 1
-                swallowed.insert(code)
-                return .start(session: session, entries: entries, selection: selection, columns: columns, display: built.display)
-            }
-            // Nothing to show: the key goes on, so ⌥^ still types and ⌘⇥ is not lost silently.
-            guard let reaction else {
-                lock.withLock { _ = swallowed.remove(code) }  // its release must go on too
-                return false
-            }
-            react(reaction)
-            return true
-        }
-        react(perform(input))
         lock.withLock { _ = swallowed.insert(code) }
+        // A held Q must quit only the app chosen, a held Esc only go back one level.
+        guard !repeating || input.repeatsWhenHeld else { return true }
+        trigger(input)
         return true
     }
 
+    /// Starts a session, or applies a key to the one open or being built. Any thread but main's would do;
+    /// the key thread and the password-field hot keys call it. Never waits for an app.
+    private func trigger(_ input: SwitcherKeys.Input) {
+        let start: SwitcherKeys.Mode? = lock.withLock {
+            if pending != nil {
+                pending!.append(input)  // applied once the list is there, a new ⌘⇥ after a release too
+                // A new ⌘⇥ after letting go takes keys again for the session it opens; its release ends that.
+                if case .trigger = input { pendingReleased = false }
+                if input == .release { pendingReleased = true }
+                return nil
+            }
+            guard !keys.isActive, case .trigger(let mode, _) = input else { return nil }
+            pending = []
+            pendingReleased = false
+            sessionModifier = mode == .all ? .maskCommand : .maskAlternate
+            return mode
+        }
+        guard let mode = start else {
+            if lock.withLock({ keys.isActive }) { react(perform(input)) }
+            return
+        }
+        builder.async { [self] in begin(mode, with: input) }
+    }
+
+    /// On the builder queue: builds the list, opens the session and catches up on what happened meanwhile.
+    private func begin(_ mode: SwitcherKeys.Mode, with input: SwitcherKeys.Input) {
+        let built = build(mode)
+        // Opening the session and applying the keys queued meanwhile happen as one step, so no release seen
+        // in between can act on the session before it has caught up. Keys up to the release belong to this
+        // session; a ⌘⇥ after it starts the next one.
+        let (reactions, next): ([Reaction?], ArraySlice<SwitcherKeys.Input>) = lock.withLock {
+            let meanwhile = pending ?? []
+            // Unticked while the list was being built: nothing could ever close a session now.
+            guard pending != nil, activeTap != nil, !keys.isActive else { pending = nil; return ([], []) }
+            pending = nil
+            pendingReleased = false
+            let outcome = keys.handle(input, count: built.entries.count, columns: built.columns, currentFirst: built.currentFirst)
+            guard case .started(_, let selection) = outcome else { return ([], []) }  // nothing to show
+            entries = built.entries
+            openGroup = nil
+            columns = built.columns
+            display = built.display
+            session += 1
+            let start = Reaction.start(session: session, entries: entries, selection: selection, columns: columns, display: built.display)
+            let release = meanwhile.firstIndex(of: .release).map { $0 + 1 } ?? meanwhile.count
+            return ([start] + meanwhile[..<release].map(performLocked), meanwhile[release...])
+        }
+        guard !reactions.isEmpty else { return }
+        reactions.forEach(react)
+        // Let go before the list was there without the tap noticing: a quick tap, which switches to the
+        // window preselected.
+        releaseIfLetGo(CGEventSource.flagsState(.combinedSessionState))
+        next.forEach(trigger)
+    }
+
     private func releaseIfLetGo(_ flags: CGEventFlags) {
-        let letGo = lock.withLock { keys.isActive && !flags.contains(sessionModifier) }
+        let letGo: Bool = lock.withLock {
+            guard !flags.contains(sessionModifier) else { return false }
+            if pending != nil {
+                // The list is still being built: the release is applied once it is there.
+                if !pendingReleased { pending!.append(.release) }
+                pendingReleased = true
+                return false
+            }
+            return keys.isActive
+        }
         if letGo { react(perform(.release)) }
     }
 
@@ -236,7 +334,8 @@ final class WindowSwitcher {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         // The window the user is in counts as used last, even if its focus was never reported.
         let pick = lock.withLock { lastPick.flatMap { ProcessInfo.processInfo.systemUptime - $0.at < 1 ? $0.window : nil } }
-        let current = pick ?? front.flatMap(focusedWindowNumber)
+        // If the front app does not say, its frontmost window on screen is the one the user is in.
+        let current = pick ?? front.flatMap(focusedWindowNumber) ?? windows.first { $0.pid == front && $0.visible }?.number
         var (recent, groups) = lock.withLock { (recentSnapshot, groupsSnapshot) }
         if let current {
             recent.focus(current)
@@ -264,41 +363,44 @@ final class WindowSwitcher {
 
     /// Applies a key to the session and captures what the main thread must do.
     private func perform(_ input: SwitcherKeys.Input) -> Reaction? {
-        lock.withLock {
-            var input = input
-            let selected = keys.selection
-            if case .expand = input {
-                // Enter opens only a group, and only from the full list.
-                input = .expand(members: openGroup == nil && entries.indices.contains(selected) ? entries[selected].count : 1)
-            }
-            switch keys.handle(input, count: openGroup?.count ?? entries.count, columns: columns) {
-            case .selected(let selection):
-                return .select(selection)
-            case .expanded(let selection):
-                openGroup = entries[selected]
-                return .show(entries: openGroup!.map { [$0] }, selection: selection, columns: columns, display: display)
-            case .collapsed(let selection):
-                openGroup = nil
-                return .show(entries: entries, selection: selection, columns: columns, display: display)
-            case .picked(let selection):
-                let members = entries[selection]
-                remember(pick: members[0])
-                return .pick(members)
-            case .pickedMember(let selection):
-                let window = openGroup![selection]
-                remember(pick: window)
-                return .pickAlone(window)
-            case .quit(let selection):
-                // A group quits all its apps; inside an opened group, only the selected window's app.
-                let windows = openGroup.map { [$0[selection]] } ?? entries[selection]
-                return .quit(Set(windows.map(\.pid)))
-            case .cancelled:
-                entries = []
-                openGroup = nil
-                return .close
-            case .started, .ignored:
-                return nil
-            }
+        lock.withLock { performLocked(input) }
+    }
+
+    /// `perform` with the lock already held: a session's opening and its queued keys must apply as one step.
+    private func performLocked(_ input: SwitcherKeys.Input) -> Reaction? {
+        var input = input
+        let selected = keys.selection
+        if case .expand = input {
+            // Enter opens only a group, and only from the full list.
+            input = .expand(members: openGroup == nil && entries.indices.contains(selected) ? entries[selected].count : 1)
+        }
+        switch keys.handle(input, count: openGroup?.count ?? entries.count, columns: columns) {
+        case .selected(let selection):
+            return .select(selection)
+        case .expanded(let selection):
+            openGroup = entries[selected]
+            return .show(entries: openGroup!.map { [$0] }, selection: selection, columns: columns, display: display)
+        case .collapsed(let selection):
+            openGroup = nil
+            return .show(entries: entries, selection: selection, columns: columns, display: display)
+        case .picked(let selection):
+            let members = entries[selection]
+            remember(pick: members[0])
+            return .pick(members)
+        case .pickedMember(let selection):
+            let window = openGroup![selection]
+            remember(pick: window)
+            return .pickAlone(window)
+        case .quit(let selection):
+            // A group quits all its apps; inside an opened group, only the selected window's app.
+            let windows = openGroup.map { [$0[selection]] } ?? entries[selection]
+            return .quit(Set(windows.map(\.pid)))
+        case .cancelled:
+            entries = []
+            openGroup = nil
+            return .close
+        case .started, .ignored:
+            return nil
         }
     }
 
@@ -345,6 +447,7 @@ final class WindowSwitcher {
                 panel.select(selection)
                 // A quick tap switches without the panel flashing up.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in present(session, entries) }
+                watchForRelease()
                 forgetClosedWindows()
             case .show(let entries, let selection, let columns, let display):
                 let visible = panel.isVisible
@@ -384,6 +487,47 @@ final class WindowSwitcher {
 
     // MARK: Main thread
 
+    /// Checks the modifier while a session is open: a release can go by the tap unseen, while macOS had it
+    /// switched off or while a password field hides keys, and the session must still end.
+    private func watchForRelease() {
+        releaseCheck?.invalidate()
+        releaseCheck = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self, self.lock.withLock({ self.keys.isActive }) else { return timer.invalidate() }
+            self.releaseIfLetGo(CGEventSource.flagsState(.combinedSessionState))
+        }
+        RunLoop.main.add(releaseCheck!, forMode: .common)
+    }
+
+    /// Password fields hide keys from the tap but not from shortcuts registered with macOS. ⌘⇥ and ⇧⌘⇥
+    /// are registered too; they act only while keys are hidden, otherwise the tap already has them.
+    private func registerHotKeys() {
+        if !hotKeyHandlerInstalled {
+            var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                var id = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                  nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                WindowSwitcher.shared.hotKeyPressed(backwards: id.id == 2)
+                return noErr
+            }, 1, &pressed, nil, nil)
+            hotKeyHandlerInstalled = true
+        }
+        for (id, modifiers) in [(UInt32(1), cmdKey), (UInt32(2), cmdKey | shiftKey)] {
+            var ref: EventHotKeyRef?
+            let signature = OSType(0x5453_5241)  // "TSRA"
+            if RegisterEventHotKey(UInt32(kVK_Tab), UInt32(modifiers), EventHotKeyID(signature: signature, id: id),
+                                   GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+                hotKeys.append(ref)
+            }
+        }
+    }
+    private var hotKeyHandlerInstalled = false
+
+    fileprivate func hotKeyPressed(backwards: Bool) {
+        guard IsSecureEventInputEnabled() else { return }
+        trigger(.trigger(.all, backwards: backwards))
+    }
+
     /// Redraws the list now shown, for example after its entries started or stopped quitting.
     private func showCurrentLevel() {
         react(lock.withLock {
@@ -421,9 +565,6 @@ final class WindowSwitcher {
                           quitting: members.allSatisfy { quitting.contains($0.pid) })
     }
 
-    private func setNativeSwitcher(enabled: Bool) {
-        nativeSwitcherHotKeys.forEach { _ = CGSSetSymbolicHotKeyEnabled($0, enabled) }
-    }
 
     /// The key above ⇥ in the current layout. macOS reports some ISO keyboards, such as the German
     /// MacBook one, as ANSI, so the layout decides: where the key next to the left ⇧ types "<", the
@@ -463,10 +604,7 @@ private func character(forKeyCode code: Int) -> String? {
 /// The number of an app's focused window. Waits at most a quarter second: ⌘⇥ is pressed most of all to
 /// get away from an app that hangs, and every keystroke on the system waits for this answer.
 private func focusedWindowNumber(of pid: pid_t) -> CGWindowID? {
-    let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, 0.25)
-    guard let window = attribute(app, kAXFocusedWindowAttribute).map({ $0 as! AXUIElement }) else { return nil }
-    AXUIElementSetMessagingTimeout(window, 0.25)
+    guard let window = focusedWindow(of: pid) else { return nil }
     var number: CGWindowID = 0
     return _AXUIElementGetWindow(window, &number) == .success && number != 0 ? number : nil
 }

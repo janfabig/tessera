@@ -1,4 +1,47 @@
 import AppKit
+import TesseraCore
+
+/// Apps that recently let an Accessibility call time out, shared by the switcher's list and the
+/// grouping's looks: one hung app costs one timeout, not one per look. Any thread.
+final class BusyAppList {
+    private let lock = NSLock()
+    private var apps = BusyApps<pid_t>()
+
+    func isBusy(_ pid: pid_t) -> Bool {
+        lock.withLock { apps.isBusy(pid, at: ProcessInfo.processInfo.systemUptime) }
+    }
+
+    /// Records how an app answered; a timeout puts it on the list, an answer takes it off.
+    func record(_ pid: pid_t, _ result: AXError) {
+        lock.withLock {
+            if result == .cannotComplete { apps.markBusy(pid, at: ProcessInfo.processInfo.systemUptime) }
+            if result == .success { apps.markResponsive(pid) }
+        }
+    }
+}
+let busyApps = BusyAppList()
+
+/// One attribute of an app's window, recording a timeout: an app that stops answering halfway is skipped
+/// for its remaining windows rather than costing one timeout each.
+func windowAttribute(_ window: AXUIElement, _ name: String, of pid: pid_t) -> CFTypeRef? {
+    var value: CFTypeRef?
+    let result = AXUIElementCopyAttributeValue(window, name as CFString, &value)
+    if result == .cannotComplete { busyApps.record(pid, result) }
+    return result == .success ? value : nil
+}
+
+/// An app's windows, asking with a short timeout and skipping apps that recently did not answer.
+func axWindows(of pid: pid_t) -> [AXUIElement] {
+    guard !busyApps.isBusy(pid) else { return [] }
+    let element = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(element, 0.25)  // the default wait is the global second
+    var value: CFTypeRef?
+    let result = AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value)
+    busyApps.record(pid, result)
+    let windows = value as? [AXUIElement] ?? []
+    windows.forEach { AXUIElementSetMessagingTimeout($0, 0.25) }  // windows do not inherit their app's timeout
+    return windows
+}
 
 /// A window the switcher can show and focus.
 struct SwitchableWindow {
@@ -22,29 +65,32 @@ func switchableWindows() -> [SwitchableWindow] {
     let frontToBack = onScreen.filter { $0[kCGWindowLayer as String] as? Int == 0 }
         .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
     let depth = Dictionary(frontToBack.enumerated().map { ($0.element, $0.offset) }) { first, _ in first }
+    // An app reports a native tab in the background as a window of its own, which the window server
+    // does not list; only windows it knows are real ones, so a hidden tabbed app is not listed per tab.
+    let known = Set((CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? [])
+        .compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
     let windows = NSWorkspace.shared.runningApplications
         .filter { $0.activationPolicy == .regular }
-        .flatMap { app in standardWindows(of: app, onScreen: depth) }
+        .flatMap { app in standardWindows(of: app, onScreen: depth, known: known) }
     return windows.filter { $0.visible }.sorted { (depth[$0.number] ?? .max) < (depth[$1.number] ?? .max) } + windows.filter { !$0.visible }
 }
 
-private func standardWindows(of app: NSRunningApplication, onScreen depth: [CGWindowID: Int]) -> [SwitchableWindow] {
-    let element = AXUIElementCreateApplication(app.processIdentifier)
-    // The switcher waits for this list; a hung app must not hold it up for the global second.
-    AXUIElementSetMessagingTimeout(element, 0.25)
-    guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+private func standardWindows(of app: NSRunningApplication, onScreen depth: [CGWindowID: Int], known: Set<CGWindowID>) -> [SwitchableWindow] {
+    let windows = axWindows(of: app.processIdentifier)
     // Read once: this runs off the main thread, where AppKit may change it between two reads.
     let hidden = app.isHidden
     return windows.compactMap { window in
-        AXUIElementSetMessagingTimeout(window, 0.25)  // windows do not inherit their app element's timeout
-        let subrole = attribute(window, kAXSubroleAttribute) as? String
+        guard !busyApps.isBusy(app.processIdentifier) else { return nil }
+        let subrole = windowAttribute(window, kAXSubroleAttribute, of: app.processIdentifier) as? String
         guard attribute(window, kAXRoleAttribute) as? String == kAXWindowRole as String,
               subrole == kAXStandardWindowSubrole as String || subrole == kAXDialogSubrole as String,
               let frame = frameOf(window) else { return nil }
         var number: CGWindowID = 0
         guard _AXUIElementGetWindow(window, &number) == .success, number != 0 else { return nil }
-        let minimized = attribute(window, kAXMinimizedAttribute) as? Bool == true
-        guard depth[number] != nil || minimized || hidden else { return nil }
+        // On screen wins: right after a restore from the Dock an app still reports the window as minimized
+        // for about half a second.
+        let minimized = depth[number] == nil && attribute(window, kAXMinimizedAttribute) as? Bool == true
+        guard depth[number] != nil || ((minimized || hidden) && known.contains(number)) else { return nil }
         let title = attribute(window, kAXTitleAttribute) as? String ?? ""
         return SwitchableWindow(number: number, element: window, pid: app.processIdentifier, frame: frame,
                                 title: title, minimized: minimized, appHidden: hidden)
@@ -66,8 +112,9 @@ func focus(_ window: SwitchableWindow, with partners: [SwitchableWindow] = []) {
         AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
         // Frontmost through Accessibility works for a background app like Tessera, where macOS may
         // refuse a plain activation request; the request stays as a fallback.
-        let frontmost = AXUIElementSetAttributeValue(AXUIElementCreateApplication(window.pid),
-                                                     kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        let appElement = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        let frontmost = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if frontmost != .success { app?.activate() }
         guard !partners.isEmpty else { return }
         raise(partners, then: window)

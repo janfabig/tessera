@@ -90,6 +90,15 @@ public struct SwitcherKeys {
         case expand(members: Int)
         /// Q: quit the selected entry's apps; the switcher stays open.
         case quit
+
+        /// Whether a key held down may act again with every repeat: stepping may, everything that ends,
+        /// opens or quits must not, or one held Q quits the app after the one chosen too.
+        public var repeatsWhenHeld: Bool {
+            switch self {
+            case .trigger, .move: return true
+            case .pick, .click, .cancel, .release, .expand, .quit: return false
+            }
+        }
     }
 
     public enum Outcome: Equatable {
@@ -172,5 +181,29 @@ public struct SwitcherKeys {
         mode = nil
         groupSelection = nil
         return outcome
+    }
+}
+
+/// Apps that did not answer an Accessibility call in time. They are skipped for a while, so one hung
+/// app costs one timeout rather than one for every look; the pause doubles while the app stays busy.
+public struct BusyApps<ID: Hashable> {
+    private var until: [ID: Double] = [:]
+    private var pause: [ID: Double] = [:]
+
+    public init() {}
+
+    public mutating func markBusy(_ app: ID, at now: Double) {
+        let next = min((pause[app] ?? 1) * 2, 10)
+        pause[app] = next
+        until[app] = now + next
+    }
+
+    public mutating func markResponsive(_ app: ID) {
+        until[app] = nil
+        pause[app] = nil
+    }
+
+    public func isBusy(_ app: ID, at now: Double) -> Bool {
+        (until[app] ?? 0) > now
     }
 }

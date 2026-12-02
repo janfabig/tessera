@@ -93,6 +93,7 @@ final class SwitcherPanel: NSPanel {
     }
 
     func dismiss() {
+        Thumbnails.cancelPending()
         orderOut(nil)
         tiles.forEach { $0.removeFromSuperview() }
         tiles = []
