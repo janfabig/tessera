@@ -113,8 +113,8 @@ switcher's keys, and ScreenCaptureKit for thumbnails.
 - Tessera forgets its groups when you log out, restart the Mac or change your displays.
 - When you open a group with Return and pick one window, the group's other windows from the same app
   can still come forward with it, because macOS brings an app's windows forward together.
-- If Tessera crashes while the switcher is on, Cmd-Tab does nothing until you open Tessera again or
-  log out.
+- If Tessera is force-quit (for example with `kill -9`) while the switcher is on, Cmd-Tab does nothing
+  until you open Tessera again or log out. After an ordinary crash Tessera gives it back.
 
 ## Privacy
 
