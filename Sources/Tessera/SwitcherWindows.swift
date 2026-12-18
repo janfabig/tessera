@@ -14,7 +14,10 @@ final class BusyAppList {
     /// Records how an app answered; a timeout puts it on the list, an answer takes it off.
     func record(_ pid: pid_t, _ result: AXError) {
         lock.withLock {
-            if result == .cannotComplete { apps.markBusy(pid, at: ProcessInfo.processInfo.systemUptime) }
+            if result == .cannotComplete {
+                let running = NSRunningApplication(processIdentifier: pid)?.launchDate.map { -$0.timeIntervalSinceNow }
+                apps.markBusy(pid, at: ProcessInfo.processInfo.systemUptime, runningFor: running)
+            }
             if result == .success { apps.markResponsive(pid) }
         }
     }

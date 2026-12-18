@@ -192,7 +192,10 @@ public struct BusyApps<ID: Hashable> {
 
     public init() {}
 
-    public mutating func markBusy(_ app: ID, at now: Double) {
+    /// `runningFor`: how long the app has been running, nil if unknown. An app fails or times out until it
+    /// is ready, which would hide its first window, so it is never skipped in its first ten seconds.
+    public mutating func markBusy(_ app: ID, at now: Double, runningFor: Double? = nil) {
+        if let runningFor, runningFor < 10 { return }
         let next = min((pause[app] ?? 1) * 2, 10)
         pause[app] = next
         until[app] = now + next

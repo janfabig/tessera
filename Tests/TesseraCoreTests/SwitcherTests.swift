@@ -320,6 +320,24 @@ struct KeyRepeatTests {
 
 @Suite("Skipping apps that do not answer")
 struct BusyAppsTests {
+    /// A launching app fails or times out on Accessibility calls until it is ready; skipping it then hid
+    /// its first window from the switcher.
+    @Test("an app in its first ten seconds is never skipped")
+    func launchingAppNotSkipped() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100, runningFor: 1)
+        #expect(!busy.isBusy(7, at: 100.5))
+    }
+
+    @Test("an app running longer, or for an unknown time, is skipped")
+    func runningAppSkipped() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100, runningFor: 60)
+        busy.markBusy(8, at: 100, runningFor: nil)
+        #expect(busy.isBusy(7, at: 100.5))
+        #expect(busy.isBusy(8, at: 100.5))
+    }
+
     @Test("an app that timed out is skipped for two seconds")
     func skippedForAWhile() {
         var busy = BusyApps<Int32>()
