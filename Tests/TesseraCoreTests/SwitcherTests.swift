@@ -283,6 +283,25 @@ struct SwitcherKeysTests {
         #expect(keys.selection == 1)
     }
 
+    /// A window that appears while the switcher is open, such as a just launched app's first, joins in front.
+    @Test("when entries join in front, the selection stays on its entry")
+    func joinInFront() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)  // on entry 1
+        keys.insertInFront(1, count: 4)
+        #expect(keys.selection == 2)
+        #expect(keys.handle(.release, count: 4) == .picked(2))
+    }
+
+    @Test("when entries join in front, an opened group comes back to its place")
+    func joinInFrontInGroup() {
+        var keys = SwitcherKeys()
+        _ = keys.handle(.trigger(.all, backwards: false), count: 3)  // on entry 1
+        _ = keys.handle(.expand(members: 2), count: 3)
+        keys.insertInFront(2, count: 5)
+        #expect(keys.handle(.cancel, count: 2) == .collapsed(selection: 3))
+    }
+
     @Test("a new session starts in the full list")
     func newSessionNotInGroup() {
         var keys = SwitcherKeys()

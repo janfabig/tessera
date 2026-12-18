@@ -168,6 +168,16 @@ public struct SwitcherKeys {
 
     /// Entries at these indices of `count` went away, for example because their app quit. The selection
     /// stays on its entry, or moves to the one after it when it went away itself.
+    /// `added` entries were put in front of the full list, which now has `count`. The selection, or the
+    /// opened group's place, stays on its entry.
+    public mutating func insertInFront(_ added: Int, count: Int) {
+        if let group = groupSelection {
+            groupSelection = min(group + added, count - 1)
+        } else {
+            selection = min(selection + added, count - 1)
+        }
+    }
+
     public mutating func remove(_ removed: [Int], from count: Int) {
         let kept = (0..<count).filter { !removed.contains($0) }
         selection = max(0, min(kept.filter { $0 < selection }.count, kept.count - 1))

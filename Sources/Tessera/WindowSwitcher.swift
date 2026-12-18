@@ -60,6 +60,13 @@ final class WindowSwitcher {
     private var tap: CFMachPort?
     private var hotKeys: [EventHotKeyRef] = []
     private var releaseCheck: Timer?
+    private var arrivalCheck: Timer?
+    /// On-screen windows the open session is done with: listed, or not switchable.
+    private var seenOnScreen = Set<CGWindowID>()
+    /// When each on-screen window not yet listed was first noticed.
+    private var noticed: [CGWindowID: TimeInterval] = [:]
+    /// A look at new windows is under way: an app not ready yet can take a while to answer.
+    private var lookingUp = false
     /// Builds a session's list off the key thread: an app that answers slowly must not hold up typing.
     private let builder = DispatchQueue(label: "Tessera.switcher.build", qos: .userInteractive)
     private lazy var panel: SwitcherPanel = {
@@ -88,6 +95,8 @@ final class WindowSwitcher {
     /// The windows of the group opened with Enter, shown one by one; nil in the full list.
     private var openGroup: [SwitchableWindow]?
     private var columns = 1
+    /// How many entries fit on the display.
+    private var capacity = 1
     private var display = CGMainDisplayID()
     private var sessionModifier: CGEventFlags = []
     private var session = 0
@@ -276,6 +285,7 @@ final class WindowSwitcher {
             entries = built.entries
             openGroup = nil
             columns = built.columns
+            capacity = built.capacity
             display = built.display
             session += 1
             let start = Reaction.start(session: session, entries: entries, selection: selection, columns: columns, display: built.display)
@@ -329,7 +339,7 @@ final class WindowSwitcher {
     }
 
     /// The entries for a new session, capped to what fits on the display with the mouse.
-    private func build(_ mode: SwitcherKeys.Mode) -> (entries: [[SwitchableWindow]], columns: Int, currentFirst: Bool, display: CGDirectDisplayID) {
+    private func build(_ mode: SwitcherKeys.Mode) -> (entries: [[SwitchableWindow]], columns: Int, capacity: Int, currentFirst: Bool, display: CGDirectDisplayID) {
         let windows = switchableWindows()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         // The window the user is in counts as used last, even if its focus was never reported.
@@ -356,7 +366,7 @@ final class WindowSwitcher {
             .prefix(grid.columns * grid.rows)
             .map { entry in entry.members.map { byNumber[$0]! } }
         let currentFirst = entries.first?.contains { $0.number == current } ?? false
-        return (entries, grid.columns, currentFirst, display)
+        return (entries, grid.columns, grid.columns * grid.rows, currentFirst, display)
     }
 
     // MARK: Either thread
@@ -448,6 +458,7 @@ final class WindowSwitcher {
                 // A quick tap switches without the panel flashing up.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in present(session, entries) }
                 watchForRelease()
+                watchForNewWindows()
                 forgetClosedWindows()
             case .show(let entries, let selection, let columns, let display):
                 let visible = panel.isVisible
@@ -496,6 +507,63 @@ final class WindowSwitcher {
             self.releaseIfLetGo(CGEventSource.flagsState(.combinedSessionState))
         }
         RunLoop.main.add(releaseCheck!, forMode: .common)
+    }
+
+    /// While a session is open, windows that appear, such as the first window of an app just launched, join
+    /// the list in front: it was built before they were there.
+    private func watchForNewWindows() {
+        seenOnScreen = Set(Self.onScreenWindows().map(\.number))
+        noticed = [:]
+        arrivalCheck?.invalidate()
+        arrivalCheck = Timer(timeInterval: 0.2, repeats: true) { [weak self] timer in
+            guard let self, lock.withLock({ self.keys.isActive && self.keys.mode == .all }) else { return timer.invalidate() }
+            let arrived = Self.onScreenWindows().filter { !self.seenOnScreen.contains($0.number) }
+            guard !arrived.isEmpty, !lookingUp else { return }
+            lookingUp = true
+            builder.async { [self] in
+                let listed = switchableWindows(of: Set(arrived.map(\.pid))).filter { window in arrived.contains { $0.number == window.number } }
+                DispatchQueue.main.async { [self] in
+                    self.lookingUp = false
+                    // A window not listed may belong to an app not ready yet: it is looked at again for a
+                    // second, then taken for one the switcher does not show, such as a palette.
+                    let now = ProcessInfo.processInfo.systemUptime
+                    for window in arrived where self.noticed[window.number] == nil { self.noticed[window.number] = now }
+                    self.seenOnScreen.formUnion(listed.map(\.number))
+                    self.seenOnScreen.formUnion(arrived.filter { now - self.noticed[$0.number]! > 1 }.map(\.number))
+                    self.add(listed)
+                }
+            }
+        }
+        RunLoop.main.add(arrivalCheck!, forMode: .common)
+    }
+
+    /// Puts windows in front of the open list; the selection stays on its entry.
+    private func add(_ windows: [SwitchableWindow]) {
+        let reaction: Reaction? = lock.withLock {
+            let known = Set(entries.joined().map(\.number))
+            let new = windows.filter { !known.contains($0.number) }
+            guard keys.isActive, keys.mode == .all, !new.isEmpty else { return nil }
+            entries = Array((new.map { [$0] } + entries).prefix(capacity))
+            keys.insertInFront(new.count, count: entries.count)
+            guard openGroup == nil else { return nil }
+            return .show(entries: entries, selection: keys.selection, columns: columns, display: display)
+        }
+        react(reaction)
+        Thumbnails.refresh(windows.filter(\.visible).map { ($0.number, $0.frame) }, maxPoints: SwitcherPanel.thumbnailBox) { [weak self] number in
+            self?.panel.refresh(number)
+        }
+    }
+
+    /// Other apps' normal windows on screen, as the window server lists them.
+    private static func onScreenWindows() -> [(number: CGWindowID, pid: pid_t)] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        return (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .compactMap { info in
+                guard info[kCGWindowLayer as String] as? Int == 0,
+                      let number = info[kCGWindowNumber as String] as? CGWindowID,
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != own else { return nil }
+                return (number, pid)
+            }
     }
 
     /// Password fields hide keys from the tap but not from shortcuts registered with macOS. ⌘⇥ and ⇧⌘⇥
