@@ -21,9 +21,12 @@ final class SwitcherPanel: NSPanel {
     static let tileSize = CGSize(width: thumbnailBox.width + 2 * TileView.padding, height: TileView.height)
     static let padding: CGFloat = 8
     static let spacing: CGFloat = 6
+    /// The line under the rows with the selected entry's title.
+    static let titleHeight: CGFloat = 26
 
     var onClick: ((Int) -> Void)?
     private var tiles: [TileView] = []
+    private let titleLabel = NSTextField(labelWithString: "")
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -45,6 +48,11 @@ final class SwitcherPanel: NSPanel {
         background.layer?.cornerRadius = 14
         background.layer?.masksToBounds = true
         contentView = background
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.textColor = .labelColor
+        titleLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        background.addSubview(titleLabel)
     }
 
     override var canBecomeKey: Bool { false }
@@ -63,7 +71,7 @@ final class SwitcherPanel: NSPanel {
         let perRow = max(1, min(columns, tiles.count))
         let rows = (tiles.count + perRow - 1) / perRow
         let size = CGSize(width: CGFloat(perRow) * tile.width + CGFloat(perRow - 1) * Self.spacing + 2 * Self.padding,
-                          height: CGFloat(rows) * tile.height + CGFloat(max(0, rows - 1)) * Self.spacing + 2 * Self.padding)
+                          height: CGFloat(rows) * tile.height + CGFloat(max(0, rows - 1)) * Self.spacing + 2 * Self.padding + Self.titleHeight)
         guard let content = contentView else { return }
         for (index, view) in tiles.enumerated() {
             let row = index / perRow, column = index % perRow
@@ -72,6 +80,7 @@ final class SwitcherPanel: NSPanel {
                                         y: size.height - Self.padding - CGFloat(row + 1) * tile.height - CGFloat(row) * Self.spacing))
             content.addSubview(view)
         }
+        titleLabel.frame = NSRect(x: Self.padding, y: Self.padding, width: size.width - 2 * Self.padding, height: Self.titleHeight - 6)
         let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display }
             ?? NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
@@ -81,6 +90,7 @@ final class SwitcherPanel: NSPanel {
 
     func select(_ index: Int) {
         for (i, tile) in tiles.enumerated() { tile.selected = i == index }
+        titleLabel.stringValue = tiles.indices.contains(index) ? tiles[index].title : ""
     }
 
     /// Redraws the tiles that show this window, after a new picture arrived.
@@ -100,16 +110,21 @@ final class SwitcherPanel: NSPanel {
     }
 }
 
-/// One tile: the picture area with the window, or a group's windows in place, and the icon and title below.
+/// One tile: the window's picture, or a group's windows in place, with its apps' icons large on the
+/// picture's bottom-right corner. The panel shows the selected tile's title.
 final class TileView: NSView {
     static let padding: CGFloat = 8
-    static let height = SwitcherPanel.thumbnailBox.height + 20 + 3 * padding
+    static let iconSize: CGFloat = 64
+    /// Room below the picture for the part of the icons that hangs over its edge.
+    private static let overhang = iconSize / 4
+    static let height = SwitcherPanel.thumbnailBox.height + overhang + 2 * padding
 
     var onClick: (() -> Void)?
     var selected = false { didSet { layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.2).cgColor : nil } }
     private let entry: PanelEntry
     private let pictureArea = CALayer()
     private var memberLayers: [CGWindowID: CALayer] = [:]
+    var title: String { entry.title }
 
     init(entry: PanelEntry) {
         self.entry = entry
@@ -121,9 +136,13 @@ final class TileView: NSView {
         alphaValue = entry.quitting ? 0.35 : 1
 
         let box = SwitcherPanel.thumbnailBox
-        pictureArea.frame = CGRect(x: Self.padding, y: Self.padding + 20 + Self.padding, width: width - 2 * Self.padding, height: box.height)
+        // In a view of its own, so the icons, added later, are drawn above the pictures.
+        let pictures = NSView(frame: NSRect(x: Self.padding, y: Self.padding + Self.overhang, width: width - 2 * Self.padding, height: box.height))
+        pictures.wantsLayer = true
+        pictures.layer?.addSublayer(pictureArea)
+        addSubview(pictures)
+        pictureArea.frame = pictures.bounds
         pictureArea.isGeometryFlipped = true  // places come in top-left coordinates
-        layer?.addSublayer(pictureArea)
         let origin = CGPoint(x: (pictureArea.bounds.width - fitted.size.width) / 2, y: (box.height - fitted.size.height) / 2)
         // Last used on top: draw the members back to front.
         for place in fitted.places.reversed() {
@@ -138,20 +157,18 @@ final class TileView: NSView {
         }
         updatePictures()
 
-        // A group shows each of its apps' icons side by side, up to four, then the title.
-        var x = Self.padding
-        for image in entry.icons.prefix(4) {
-            let icon = NSImageView(frame: NSRect(x: x, y: Self.padding + 2, width: 16, height: 16))
+        // Where the picture really is: a window narrower or wider than the box leaves part of it empty.
+        let picture = fitted.size == .zero ? pictures.frame
+            : CGRect(x: pictures.frame.minX + origin.x, y: pictures.frame.minY + origin.y, width: fitted.size.width, height: fitted.size.height)
+        let icons = Array(entry.icons.prefix(4))
+        // A group's icons share the tile's width.
+        let size = min(Self.iconSize, (bounds.width - 2 * Self.padding) / CGFloat(max(1, icons.count)) - 2)
+        for (image, frame) in zip(icons, cornerIconFrames(count: icons.count, picture: picture, size: size, within: bounds)) {
+            let icon = NSImageView(frame: frame)
             icon.image = image
+            icon.imageScaling = .scaleProportionallyUpOrDown
             addSubview(icon)
-            x += 18
         }
-        let title = NSTextField(labelWithString: entry.title)
-        title.frame = NSRect(x: x + 4, y: Self.padding, width: width - Self.padding - x - 4, height: 20)
-        title.lineBreakMode = .byTruncatingTail
-        title.textColor = .labelColor
-        title.font = .systemFont(ofSize: 12)
-        addSubview(title)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }

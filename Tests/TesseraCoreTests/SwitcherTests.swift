@@ -388,3 +388,32 @@ struct BusyAppsTests {
         #expect(!busy.isBusy(7, at: 112.1))
     }
 }
+
+@Suite("Placing a tile's app icons on its picture's corner")
+struct CornerIconTests {
+    let picture = CGRect(x: 8, y: 20, width: 220, height: 124)
+    let tile = CGRect(x: 0, y: 0, width: 236, height: 160)
+
+    @Test("one icon overlaps the picture's bottom-right corner, inside the tile")
+    func oneIcon() {
+        let frames = cornerIconFrames(count: 1, picture: picture, size: 44, within: tile)
+        #expect(frames.count == 1)
+        #expect(frames[0].contains(CGPoint(x: picture.maxX - 1, y: picture.minY + 1)))
+        #expect(tile.contains(frames[0]))
+    }
+
+    @Test("a group's icons sit side by side, ending at the corner")
+    func groupIcons() {
+        let frames = cornerIconFrames(count: 3, picture: picture, size: 44, within: tile)
+        #expect(frames.count == 3)
+        #expect(frames.map(\.minX) == frames.map(\.minX).sorted())
+        for (left, right) in zip(frames, frames.dropFirst()) { #expect(left.maxX <= right.minX) }
+        #expect(frames.last == cornerIconFrames(count: 1, picture: picture, size: 44, within: tile).first)
+    }
+
+    @Test("icons never leave the tile, even for a small picture")
+    func smallPicture() {
+        let small = CGRect(x: 100, y: 60, width: 30, height: 30)
+        for frame in cornerIconFrames(count: 4, picture: small, size: 44, within: tile) { #expect(tile.contains(frame)) }
+    }
+}
