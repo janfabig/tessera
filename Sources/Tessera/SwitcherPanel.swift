@@ -131,6 +131,8 @@ final class TileView: NSView {
             member.frame = place.rect.offsetBy(dx: origin.x, dy: origin.y)
             member.cornerRadius = 4
             member.masksToBounds = true
+            // No fade when the screenshot replaces the icon: the fading icon would already be stretched to the window.
+            member.actions = ["contents": NSNull()]
             pictureArea.addSublayer(member)
             memberLayers[place.id] = member
         }
