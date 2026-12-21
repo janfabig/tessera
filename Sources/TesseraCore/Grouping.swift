@@ -70,10 +70,11 @@ func display(of frame: CGRect, in displays: [CGRect]) -> Int? {
 /// The windows to bring forward with the one the user switched to, in the order to raise them.
 ///
 /// `frames` holds every window on screen, with IDs ascending from back to front. `partners` are the
-/// windows the picked one was last arranged with that are on screen, `partnerAway` says whether
-/// another one is off screen, and `taken` are the windows of other layouts on screen.
+/// windows the picked one was last arranged with that are on screen, and `partnerAway` says whether
+/// another one is off screen. Only those count: windows that merely sit next to the picked one were
+/// not arranged with it.
 func windowsToRaise<ID: Hashable & Comparable>(
-    focused: ID, frames: [ID: CGRect], displays: [CGRect], partners: Set<ID>, partnerAway: Bool = false, taken: Set<ID> = []
+    focused: ID, frames: [ID: CGRect], displays: [CGRect], partners: Set<ID>, partnerAway: Bool = false
 ) -> [ID] {
     guard let picked = frames[focused] else { return [] }
     let local = frames.filter { display(of: $0.value, in: displays) == display(of: picked, in: displays) }
@@ -87,17 +88,12 @@ func windowsToRaise<ID: Hashable & Comparable>(
     }
     // A window the picked one lies on belongs to an older layout; it covers tiles, it is not one.
     let tiles = local.filter { $0.key == focused || !liesUnder(focused, $0.key) }
-    // Remembered partners come first, as long as they still tile with the picked window: a window
-    // moved away by hand has left its layout. Without them, a tile next to it stands in, but never
-    // a window that has a layout of its own or is buried under one that has.
-    func free(_ id: ID) -> Bool {
-        !taken.contains { local[$0] != nil && ($0 == id || ($0 > id && overlap($0, id))) }
-    }
+    // Remembered partners count as long as they still tile with the picked window: a window moved
+    // away by hand has left its layout.
     let mine = tiles.filter { $0.key == focused || partners.contains($0.key) }
     // With a partner off screen the rest need not touch each other: the middle one may be the gone one.
     let remembered = partnerAway ? [mine.keys.sorted()].filter { $0.count >= 2 } : groups(of: mine)
-    let standIns = groups(of: tiles.filter { $0.key == focused || free($0.key) })
-    guard let group = (remembered + standIns).first(where: { $0.contains(focused) }) else { return [] }
+    guard let group = remembered.first(where: { $0.contains(focused) }) else { return [] }
 
     var raised: [ID] = []
     for member in group where member != focused {
@@ -117,14 +113,14 @@ func windowsToRaise<ID: Hashable & Comparable>(
 
 /// The same decision for windows listed back to front under any kind of ID.
 public func windowsToRaise<ID: Hashable>(
-    picked: ID, windows: [(id: ID, frame: CGRect)], displays: [CGRect], partners: Set<ID>, taken: Set<ID>
+    picked: ID, windows: [(id: ID, frame: CGRect)], displays: [CGRect], partners: Set<ID>
 ) -> [ID] {
     guard let focused = windows.firstIndex(where: { $0.id == picked }) else { return [] }
     let frames = Dictionary(uniqueKeysWithValues: windows.enumerated().map { ($0.offset, $0.element.frame) })
     func ranks(_ ids: Set<ID>) -> Set<Int> { Set(windows.indices.filter { ids.contains(windows[$0].id) }) }
     let away = !partners.isSubset(of: windows.map(\.id))
     return windowsToRaise(focused: focused, frames: frames, displays: displays, partners: ranks(partners),
-                          partnerAway: away, taken: ranks(taken))
+                          partnerAway: away)
         .map { windows[$0].id }
 }
 
@@ -264,10 +260,18 @@ public struct Layouts<ID: Hashable> {
         standing.first { $0.contains(window) }?.subtracting([window]) ?? []
     }
 
-    /// Every window whose layout still has two or more windows on screen. A window whose partners
-    /// are all closed, minimized or background tabs is free for a neighbour again.
-    public func grouped(among present: Set<ID>) -> Set<ID> {
-        Set(standing.filter { $0.intersection(present).count >= 2 }.joined())
+    /// The windows to raise with this one, given the windows on screen. Its current partners count, even
+    /// when some are off screen. When none of them is on screen, as after the window that replaced it in
+    /// its layout was closed, the newest earlier layout it was arranged in comes back with the windows of
+    /// it that are on screen and not busy in another layout in view. Windows never arranged with it don't count.
+    public func partners(of window: ID, onScreen: Set<ID>) -> Set<ID> {
+        let current = partners(of: window)
+        guard current.isDisjoint(with: onScreen) else { return current }
+        let busy = Set(standing.filter { $0.intersection(onScreen).count >= 2 }.joined())
+        let earlier = formed.last { old in
+            old.contains(window) && !old.subtracting([window]).intersection(onScreen).subtracting(busy).isEmpty
+        }
+        return earlier.map { $0.subtracting([window]).intersection(onScreen).subtracting(busy) } ?? current
     }
 }
 

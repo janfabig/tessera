@@ -233,9 +233,9 @@ func focusMoved(in pid: pid_t) {
         observeSoon()
         return
     }
-    let partners = layouts.partners(of: picked.number)
+    let partners = layouts.partners(of: picked.number, onScreen: Set(windows.map(\.number)))
     let raised = windowsToRaise(
-        picked: picked.number, windows: windows.map { ($0.number, $0.frame) }, displays: displayBounds(), partners: partners, taken: layouts.grouped(among: Set(windows.map(\.number)))
+        picked: picked.number, windows: windows.map { ($0.number, $0.frame) }, displays: displayBounds(), partners: partners
     ).compactMap { number in windows.first { $0.number == number } }
     log("picked \(describe(picked)), remembered partners \(partners.sorted()), raising \(raised.map(describe)) after \(Int(Date().timeIntervalSince(started) * 1000)) ms, back to front: \(windows.map(describe))")
     observeSoon()  // a new window has no move to announce it

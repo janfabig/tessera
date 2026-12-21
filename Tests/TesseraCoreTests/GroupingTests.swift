@@ -325,7 +325,7 @@ struct Desk {
     mutating func pick(_ id: String) {
         toFront(id)
         let raised = windowsToRaise(picked: id, windows: stack, displays: displays,
-                                    partners: layouts.partners(of: id), taken: layouts.grouped(among: Set(stack.map(\.id))))
+                                    partners: layouts.partners(of: id, onScreen: Set(stack.map(\.id))))
         raised.forEach { toFront($0) }
         toFront(id)
         look()
@@ -659,21 +659,23 @@ struct LayoutMemoryTests {
     @Test("a partner moved out of the layout by hand is no longer raised")
     func movedPartnerIsDropped() {
         let windows = [("b", floating), ("cover", maximized), ("a", left)]
-        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["b"], taken: []) == [])
+        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["b"]) == [])
     }
 
     @Test("remembered partners come before a free window on the same tile")
     func rememberedPartnerBeatsAFreeWindow() {
         let windows = [("b", right), ("free", right), ("cover", maximized), ("a", left)]
-        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["b"], taken: ["a", "b"]) == ["b"])
+        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["b"]) == ["b"])
     }
 
-    @Test("without a remembered partner a free tile next to the picked window stands in")
-    func freeTileStandsIn() {
+    // Regression: two windows opened side by side on their own came up together, although the switcher
+    // showed them apart. Only layouts the user arranged count; a neighbouring tile no longer stands in.
+    @Test("without a remembered partner nothing is raised, even with a free tile next to the picked window")
+    func freeTileDoesNotStandIn() {
         let windows = [("b", right), ("cover", maximized), ("a", left)]
-        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: [], taken: []) == ["b"])
+        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: []) == [])
         // The same when the picked window itself has a layout whose other windows are gone.
-        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["gone"], taken: ["a", "gone"]) == ["b"])
+        #expect(windowsToRaise(picked: "a", windows: windows, displays: displays, partners: ["gone"]) == [])
     }
 
     // Regression: with the partner closed or minimized, the tile next to the picked window belongs
@@ -681,20 +683,14 @@ struct LayoutMemoryTests {
     @Test("a window remembered in another layout does not stand in")
     func rememberedWindowsDoNotStandIn() {
         let windows = [("b", right), ("a", left), ("cover", maximized), ("c", right)]
-        #expect(windowsToRaise(picked: "c", windows: windows, displays: displays, partners: ["gone"], taken: ["a", "b", "c"]) == [])
+        #expect(windowsToRaise(picked: "c", windows: windows, displays: displays, partners: ["gone"]) == [])
     }
 
     // Regression: a free window was dug out from under the visible tile of another pair.
     @Test("a free window buried under another layout's tile does not stand in")
     func buriedFreeWindowDoesNotStandIn() {
         let windows = [("free", left), ("a", left), ("b", right), ("d", right)]
-        #expect(windowsToRaise(picked: "d", windows: windows, displays: displays, partners: ["gone"], taken: ["a", "b", "d", "gone"]) == [])
-    }
-
-    @Test("only layouts with two or more windows on screen count as taken")
-    func takenNeedsTwoOnScreen() {
-        let desk = desk([("a", left), ("b", right), ("c", left), ("d", right)])
-        #expect(desk.layouts.grouped(among: ["a", "b", "c"]) == ["a", "b"])
+        #expect(windowsToRaise(picked: "d", windows: windows, displays: displays, partners: ["gone"]) == [])
     }
 
     // Regression: a tab that came to the front joined no layout, so with a second pair stacked on
