@@ -387,6 +387,28 @@ struct BusyAppsTests {
         busy.markBusy(7, at: 110)
         #expect(!busy.isBusy(7, at: 112.1))
     }
+
+    /// One slow answer while Jan closed windows hid Claude's visible window from ⌘⇥ until he clicked it.
+    @Test("a busy app with a window on screen is still asked")
+    func appOnScreenStillAsked() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100)
+        #expect(!busy.skips(7, at: 101, showingWindow: true))
+        #expect(busy.skips(7, at: 101, showingWindow: false))
+        #expect(!busy.skips(7, at: 102.1, showingWindow: false))
+    }
+
+    /// Asking a hung app on every ⌘⇥ would cost a timeout each time and still list nothing.
+    @Test("a visible app that times out again is skipped like any other")
+    func visibleAppBacksOffWhenHung() {
+        var busy = BusyApps<Int32>()
+        busy.markBusy(7, at: 100)
+        busy.markBusy(7, at: 101)
+        #expect(busy.skips(7, at: 102, showingWindow: true))
+        busy.markResponsive(7)
+        busy.markBusy(7, at: 110)
+        #expect(!busy.skips(7, at: 111, showingWindow: true))
+    }
 }
 
 @Suite("Placing a tile's app icons on its picture's corner")
