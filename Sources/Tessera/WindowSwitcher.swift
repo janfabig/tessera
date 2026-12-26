@@ -104,7 +104,8 @@ final class WindowSwitcher {
     private var swallowed = Set<Int64>()
     /// The order of use and the remembered layouts, handed over by the main thread.
     private var recentSnapshot = RecentWindows<CGWindowID>()
-    private var groupsSnapshot: [Set<CGWindowID>] = []
+    /// Nil while grouping is paused.
+    private var layoutsSnapshot: Layouts<CGWindowID>?
     private var sameAppKey = Int64(kVK_ISO_Section)
     /// The key that types "q" in the current layout.
     private var quitKey = Int64(kVK_ANSI_Q)
@@ -191,10 +192,10 @@ final class WindowSwitcher {
     }
 
     /// The main thread hands over what the tap thread needs to order and group entries.
-    func publish(recent: RecentWindows<CGWindowID>, groups: [Set<CGWindowID>]) {
+    func publish(recent: RecentWindows<CGWindowID>, layouts: Layouts<CGWindowID>?) {
         lock.withLock {
             recentSnapshot = recent
-            groupsSnapshot = groups
+            layoutsSnapshot = layouts
         }
     }
 
@@ -346,7 +347,7 @@ final class WindowSwitcher {
         let pick = lock.withLock { lastPick.flatMap { ProcessInfo.processInfo.systemUptime - $0.at < 1 ? $0.window : nil } }
         // If the front app does not say, its frontmost window on screen is the one the user is in.
         let current = pick ?? front.flatMap(focusedWindowNumber) ?? windows.first { $0.pid == front && $0.visible }?.number
-        var (recent, groups) = lock.withLock { (recentSnapshot, groupsSnapshot) }
+        var (recent, layouts) = lock.withLock { (recentSnapshot, layoutsSnapshot) }
         if let current {
             recent.focus(current)
             lock.withLock { recentSnapshot.focus(current) }
@@ -355,14 +356,15 @@ final class WindowSwitcher {
         let pool = mode == .sameApp ? windows.filter { $0.pid == front } : windows
         let byNumber = Dictionary(pool.map { ($0.number, $0) }) { first, _ in first }
         let visible = Set(pool.filter(\.visible).map(\.number))
-        // Only remembered layouts collapse, and only in the list of all windows.
-        groups = mode == .all ? groups.map { $0.intersection(visible) } : []
+        let ordered = recent.ordered(pool.map(\.number))
+        // Only remembered layouts collapse, and only in the list of all windows, as the windows a pick raises.
+        let groups = mode == .all ? layouts?.groups(among: ordered.filter(visible.contains)) ?? [] : []
         let display = displayWithMouse()
         let bounds = CGDisplayBounds(display)
         // Leaves room for the menu bar and the Dock, which only AppKit knows on the main thread.
         let grid = switcherGrid(area: CGSize(width: bounds.width * 0.9, height: bounds.height * 0.8 - SwitcherPanel.titleHeight),
                                 tile: SwitcherPanel.tileSize, padding: SwitcherPanel.padding, spacing: SwitcherPanel.spacing)
-        let entries = switcherEntries(recent.ordered(pool.map(\.number)), layouts: groups)
+        let entries = switcherEntries(ordered, layouts: groups)
             .prefix(grid.columns * grid.rows)
             .map { entry in entry.members.map { byNumber[$0]! } }
         let currentFirst = entries.first?.contains { $0.number == current } ?? false

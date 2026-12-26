@@ -216,7 +216,7 @@ func pickedAlone(_ window: CGWindowID) {
 
 /// Hands the order of use and the remembered layouts to the switcher's key thread.
 func publishSwitcherSnapshot() {
-    WindowSwitcher.shared.publish(recent: recent, groups: paused ? [] : layouts.standing)
+    WindowSwitcher.shared.publish(recent: recent, layouts: paused ? nil : layouts)
 }
 
 /// Raises the hidden members of the group of an app's focused window. Runs when the app is activated

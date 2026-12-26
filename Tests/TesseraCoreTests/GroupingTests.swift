@@ -611,6 +611,43 @@ struct LayoutMemoryTests {
         #expect(desk.isAbove("a", "word"))
     }
 
+    // Regression: picking b raised a, but the switcher showed them apart: it went by the layout of a and
+    // the closed c.
+    @Test("the switcher shows a window with the partners it is raised with")
+    func switcherGroupsMatchRaise() {
+        var desk = desk([("a", left), ("b", right), ("c", right)])
+        desk.hide("c")
+        desk.put("word", at: maximized)
+        #expect(desk.layouts.groups(among: ["word", "b", "a"]) == [["a", "b"]])
+    }
+
+    @Test("the switcher shows the pair underneath once a window of the top pair is closed")
+    func switcherGroupsAfterClosingTopPair() {
+        var desk = desk([("a", left), ("b", right), ("c", left), ("d", right)])
+        desk.hide("d")
+        let visible = ["c", "b", "a"]
+        let groups = desk.layouts.groups(among: visible)
+        #expect(groups == [["a", "b"]])
+        for id in visible {
+            let shown = groups.first { $0.contains(id) }?.subtracting([id]) ?? []
+            #expect(shown == desk.layouts.partners(of: id, onScreen: Set(visible)).intersection(visible), "\(id)")
+        }
+    }
+
+    // Regression, found by a fuzz test: b and d came back from one earlier layout and showed as a group, but
+    // they sit on the same tile, and a pick brings only the top one forward.
+    @Test("the switcher never groups windows stacked on one tile")
+    func switcherGroupsSkipStackedWindows() {
+        var desk = desk([("d", left), ("b", left)])
+        desk.hide("d")
+        desk.arrange("a", at: topRight)
+        desk.hide("b")
+        desk.show("d")
+        desk.show("b")
+        desk.arrange("c", at: left)
+        #expect(desk.layouts.groups(among: ["d", "a", "c", "b"]) == [["a", "c"]])
+    }
+
     // Regression: the half was taken for "part of the old layout in view" and the buried quarter stayed its partner.
     @Test("a quarter grown to a half over its sibling leaves the sibling behind")
     func quarterGrownToAHalf() {

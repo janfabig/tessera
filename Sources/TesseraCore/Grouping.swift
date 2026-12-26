@@ -273,6 +273,28 @@ public struct Layouts<ID: Hashable> {
         }
         return earlier.map { $0.subtracting([window]).intersection(onScreen).subtracting(busy) } ?? current
     }
+
+    /// The groups the switcher shows among `visible`: each window with the partners it is raised with.
+    /// A window that two of them want goes with the first window listed, so list the most recently used
+    /// first; the other one then still raises it, as it did before the switcher went by these groups.
+    public func groups(among visible: [ID]) -> [Set<ID>] {
+        let onScreen = Set(visible)
+        var taken = Set<ID>()
+        var groups: [Set<ID>] = []
+        for window in visible where !taken.contains(window) {
+            let partners = partners(of: window, onScreen: onScreen).subtracting(taken)
+            var group = [window]
+            for other in visible where partners.contains(other) {
+                // Windows stacked on one tile never come forward together: a pick shows only the top one.
+                guard let frame = frames?[other], !group.contains(where: { frames?[$0] == frame }) else { continue }
+                group.append(other)
+            }
+            guard group.count >= 2 else { continue }
+            taken.formUnion(group)
+            groups.append(Set(group))
+        }
+        return groups
+    }
 }
 
 /// Saved when Tessera quits and read when it starts, so an update or restart keeps what was arranged.
