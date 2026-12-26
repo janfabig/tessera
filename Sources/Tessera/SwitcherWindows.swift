@@ -44,14 +44,18 @@ func windowAttribute(_ window: AXUIElement, _ name: String, of pid: pid_t) -> CF
 }
 
 /// An app's windows, asking with a short timeout and skipping apps that recently did not answer, unless
-/// the app is `showingWindow` on screen.
-func axWindows(of pid: pid_t, showingWindow: Bool = false) -> [AXUIElement] {
-    guard !busyApps.skips(pid, showingWindow: showingWindow) else { return [] }
+/// the app is `showingWindow` on screen. Nil if skipped or the app did not answer. An answer here does not
+/// take the app off the busy list: only a look that also got its windows' answers does.
+func axWindows(of pid: pid_t, showingWindow: Bool = false) -> [AXUIElement]? {
+    guard !busyApps.skips(pid, showingWindow: showingWindow) else { return nil }
     let element = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(element, 0.25)  // the default wait is the global second
     var value: CFTypeRef?
     let result = AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value)
-    busyApps.record(pid, result)
+    guard result == .success else {
+        busyApps.record(pid, result)
+        return nil
+    }
     let windows = value as? [AXUIElement] ?? []
     windows.forEach { AXUIElementSetMessagingTimeout($0, 0.25) }  // windows do not inherit their app's timeout
     return windows
@@ -101,13 +105,13 @@ func switchableWindows(of apps: Set<pid_t>? = nil) -> [SwitchableWindow] {
 private func standardWindows(of app: NSRunningApplication, showing: Bool, onScreen depth: [CGWindowID: Int],
                              bounds: [CGWindowID: CGRect], known: Set<CGWindowID>) -> [SwitchableWindow] {
     let pid = app.processIdentifier
-    let windows = axWindows(of: pid, showingWindow: showing)
+    guard let windows = axWindows(of: pid, showingWindow: showing) else { return [] }
     // Read once: this runs off the main thread, where AppKit may change it between two reads.
     let hidden = app.isHidden
     // Only this look's own timeout stops it, not a busy mark another thread sets meanwhile. A window whose
     // role timed out is still listed, with the window server's frame, and the app's later windows are not.
     var stalled = false
-    return windows.compactMap { window in
+    let listed = windows.compactMap { window -> SwitchableWindow? in
         var number: CGWindowID = 0
         let numbered = _AXUIElementGetWindow(window, &number) == .success && number != 0
         guard !stalled else { return nil }
@@ -119,17 +123,19 @@ private func standardWindows(of app: NSRunningApplication, showing: Bool, onScre
         let (roleResult, role) = timedAttribute(window, kAXRoleAttribute, of: pid)
         stalled = roleResult == .cannotComplete
         let axFrame = stalled ? nil : frameOf(window)
-        guard roleResult != .success || role as? String == kAXWindowRole as String,
+        guard stalled || role as? String == kAXWindowRole as String,
               subrole as? String == kAXStandardWindowSubrole as String || subrole as? String == kAXDialogSubrole as String,
               numbered, let frame = axFrame ?? bounds[number] else { return nil }
         // On screen wins: right after a restore from the Dock an app still reports the window as minimized
         // for about half a second.
         let minimized = depth[number] == nil && !stalled && attribute(window, kAXMinimizedAttribute) as? Bool == true
         guard depth[number] != nil || ((minimized || hidden) && known.contains(number)) else { return nil }
-        let title = stalled ? "" : attribute(window, kAXTitleAttribute) as? String ?? ""
+        let title = stalled || axFrame == nil ? "" : attribute(window, kAXTitleAttribute) as? String ?? ""
         return SwitchableWindow(number: number, element: window, pid: pid, frame: frame,
                                 title: title, minimized: minimized, appHidden: hidden)
     }
+    if !stalled { busyApps.record(pid, .success) }
+    return listed
 }
 
 /// Brings one window to the front and gives it focus: unhides its app, restores it if minimized,

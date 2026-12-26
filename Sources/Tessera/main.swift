@@ -38,8 +38,11 @@ func focusedWindow(of pid: pid_t) -> AXUIElement? {
     AXUIElementSetMessagingTimeout(app, 0.25)
     var value: CFTypeRef?
     let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-    busyApps.record(pid, result)
-    guard result == .success, let value else { return nil }
+    // Only a timeout counts: like the window list, this answer says nothing about the window's own.
+    guard result == .success, let value else {
+        busyApps.record(pid, result)
+        return nil
+    }
     let window = value as! AXUIElement
     AXUIElementSetMessagingTimeout(window, 0.25)
     return window
@@ -93,8 +96,11 @@ func allWindows() -> [Window] {
     }) { first, _ in first }
     return NSWorkspace.shared.runningApplications
         .filter { $0.activationPolicy == .regular && !$0.isHidden }
-        .flatMap { app in
-            axWindows(of: app.processIdentifier).compactMap { window -> (window: Window, depth: Int)? in
+        .flatMap { app -> [(window: Window, depth: Int)] in
+            guard let windows = axWindows(of: app.processIdentifier) else { return [] }
+            // Takes no app off the busy list: it asks fewer questions than the switcher, so an answer to all
+            // of them says nothing about the ones the switcher waits for.
+            return windows.compactMap { window -> (window: Window, depth: Int)? in
                 var number: CGWindowID = 0
                 guard _AXUIElementGetWindow(window, &number) == .success, let rank = depth[number],
                       !busyApps.isBusy(app.processIdentifier),
