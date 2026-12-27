@@ -49,7 +49,7 @@ func windowAttribute(_ window: AXUIElement, _ name: String, of pid: pid_t) -> CF
 func axWindows(of pid: pid_t, showingWindow: Bool = false) -> [AXUIElement]? {
     guard !busyApps.skips(pid, showingWindow: showingWindow) else { return nil }
     let element = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(element, 0.25)  // the default wait is the global second
+    AXUIElementSetMessagingTimeout(element, 0.25)  // the default wait is several seconds
     var value: CFTypeRef?
     let result = AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value)
     guard result == .success else {
@@ -112,9 +112,10 @@ private func standardWindows(of app: NSRunningApplication, showing: Bool, onScre
     // role timed out is still listed, with the window server's frame, and the app's later windows are not.
     var stalled = false
     let listed = windows.compactMap { window -> SwitchableWindow? in
+        guard !stalled else { return nil }
+        // Before the app is asked anything else: once it stalls, this may not arrive either.
         var number: CGWindowID = 0
         let numbered = _AXUIElementGetWindow(window, &number) == .success && number != 0
-        guard !stalled else { return nil }
         let (subroleResult, subrole) = timedAttribute(window, kAXSubroleAttribute, of: pid)
         guard subroleResult != .cannotComplete else {
             stalled = true

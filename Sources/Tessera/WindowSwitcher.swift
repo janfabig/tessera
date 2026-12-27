@@ -9,6 +9,8 @@ private func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int32, _ isEnabled: Bool) -> 
 @_silgen_name("CGSIsSymbolicHotKeyEnabled")
 private func CGSIsSymbolicHotKeyEnabled(_ hotKey: Int32) -> Bool
 private let nativeSwitcherHotKeys: [Int32] = [1, 2]
+/// Guards `nativeSwitcherBefore` and its saved copy: the main thread and the quit-signal queue both change them.
+private let nativeSwitcherLock = NSLock()
 
 /// macOS's own ⌘⇥ as it was before Tessera took it over; nil while Tessera has not. Kept in the
 /// preferences too, so a start after a crash or a forced quit can give it back. The setting lasts only
@@ -22,28 +24,32 @@ private var nativeSwitcherBefore: [Bool]? = {
     return saved["state"] as? [Bool]
 }()
 
-/// Gives ⌘⇥ back to macOS exactly as it was: another switcher such as AltTab may have had it off.
-/// Safe to call from any thread and, best effort, from a crash handler.
+/// Gives ⌘⇥ back to macOS: turns back on what was on before. Another switcher such as AltTab may have
+/// had it off. Safe to call from any thread.
 func giveBackNativeSwitcher() {
-    guard let before = nativeSwitcherBefore else { return }
-    for (hotKey, enabled) in zip(nativeSwitcherHotKeys, before) { _ = CGSSetSymbolicHotKeyEnabled(hotKey, enabled) }
-    nativeSwitcherBefore = nil
-    UserDefaults.standard.removeObject(forKey: "nativeSwitcherBefore")
+    nativeSwitcherLock.withLock {
+        guard let before = nativeSwitcherBefore else { return }
+        hotKeysToTurnBackOn(nativeSwitcherHotKeys, before: before).forEach { _ = CGSSetSymbolicHotKeyEnabled($0, true) }
+        nativeSwitcherBefore = nil
+        UserDefaults.standard.removeObject(forKey: "nativeSwitcherBefore")
+    }
 }
 
-/// For a crash handler: only the window-server calls, nothing that could wait on a lock the crash holds.
+/// For a crash handler: only the window-server calls, no lock, which the crash may hold.
 /// The saved state stays, so the next start gives ⌘⇥ back again.
 func giveBackNativeSwitcherAfterCrash() {
     guard let before = nativeSwitcherBefore else { return }
-    for (hotKey, enabled) in zip(nativeSwitcherHotKeys, before) { _ = CGSSetSymbolicHotKeyEnabled(hotKey, enabled) }
+    for (hotKey, enabled) in zip(nativeSwitcherHotKeys, before) where enabled { _ = CGSSetSymbolicHotKeyEnabled(hotKey, true) }
 }
 
 private func takeOverNativeSwitcher() {
-    if nativeSwitcherBefore == nil {
-        nativeSwitcherBefore = nativeSwitcherHotKeys.map(CGSIsSymbolicHotKeyEnabled)
-        UserDefaults.standard.set(["session": sessionMarker(), "state": nativeSwitcherBefore!], forKey: "nativeSwitcherBefore")
+    nativeSwitcherLock.withLock {
+        if nativeSwitcherBefore == nil {
+            nativeSwitcherBefore = nativeSwitcherHotKeys.map(CGSIsSymbolicHotKeyEnabled)
+            UserDefaults.standard.set(["session": sessionMarker(), "state": nativeSwitcherBefore!], forKey: "nativeSwitcherBefore")
+        }
+        nativeSwitcherHotKeys.forEach { _ = CGSSetSymbolicHotKeyEnabled($0, false) }
     }
-    nativeSwitcherHotKeys.forEach { _ = CGSSetSymbolicHotKeyEnabled($0, false) }
 }
 
 /// ⌘⇥ switches between all windows, ⌥ and the key above ⇥ between the front app's windows.
@@ -142,9 +148,11 @@ final class WindowSwitcher {
                                           eventsOfInterest: mask, callback: tapCallback, userInfo: nil),
               let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return false }
         self.tap = tap
-        lock.withLock { activeTap = tap }
+        lock.withLock {
+            activeTap = tap
+            keys = SwitcherKeys()
+        }
         updateSameAppKey()
-        keys = SwitcherKeys()
         let thread = Thread { [self] in
             lock.withLock { tapRunLoop = CFRunLoopGetCurrent() }
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
@@ -158,8 +166,8 @@ final class WindowSwitcher {
         takeOverNativeSwitcher()
         registerHotKeys()
         Thumbnails.requestAccess()
-        Thumbnails.refresh(switchableWindows().filter(\.visible).map { ($0.number, $0.frame) },
-                           maxPoints: SwitcherPanel.thumbnailBox) { [weak self] in self?.panel.refresh($0) }
+        // From the window server's list, not by asking every app on the main thread, where a hung one would stall.
+        pictureAhead(left: nil)
         return true
     }
 
@@ -177,6 +185,7 @@ final class WindowSwitcher {
             if keys.isActive { _ = keys.handle(.cancel, count: entries.count) }
             pending = nil
             entries = []
+            openGroup = nil
             swallowed = []
             session += 1
         }

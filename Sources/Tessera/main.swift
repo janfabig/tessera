@@ -25,10 +25,7 @@ func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
 func frameOf(_ window: AXUIElement) -> CGRect? {
     guard let position = attribute(window, kAXPositionAttribute),
           let size = attribute(window, kAXSizeAttribute) else { return nil }
-    var frame = CGRect.zero
-    AXValueGetValue(position as! AXValue, .cgPoint, &frame.origin)
-    AXValueGetValue(size as! AXValue, .cgSize, &frame.size)
-    return frame
+    return windowFrame(position: position, size: size)
 }
 
 /// An app's focused window, asking with a short timeout and skipping apps that recently did not answer.

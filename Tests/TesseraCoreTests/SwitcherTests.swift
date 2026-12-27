@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import Testing
@@ -31,6 +32,50 @@ struct RecentWindowsTests {
         var recent = RecentWindows<String>()
         ["a", "b", "a"].forEach { recent.focus($0) }
         #expect(recent.ordered(["a", "b"]) == ["a", "b"])
+    }
+}
+
+@Suite("Forgetting closed windows")
+struct ForgettingWindowsTests {
+    @Test("a window that is gone drops out of the order of use")
+    func goneWindowForgotten() {
+        var recent = RecentWindows<Int>()
+        recent.focus(1)
+        recent.focus(2)
+        recent.keep(only: [1])
+        #expect(recent.ordered([2, 1]) == [1, 2])
+    }
+}
+
+@Suite("Giving macOS's shortcuts back")
+struct NativeHotKeysTests {
+    // Regression, from Rectangle's port: a shortcut that another switcher had off when Tessera took over
+    // was turned off again on quit, though that switcher may have quit and turned it back on: ⌘⇥ was dead.
+    @Test("only the shortcuts that were on are turned back on")
+    func onlyThoseThatWereOn() {
+        #expect(hotKeysToTurnBackOn([1, 2], before: [true, false]) == [1])
+        #expect(hotKeysToTurnBackOn([1, 2], before: [false, false]) == [])
+    }
+}
+
+@Suite("Reading a window's frame")
+struct WindowFrameTests {
+    @Test("a position and a size make a frame")
+    func validFrame() throws {
+        var origin = CGPoint(x: 10, y: 20)
+        var size = CGSize(width: 300, height: 200)
+        let position = try #require(AXValueCreate(.cgPoint, &origin))
+        let extent = try #require(AXValueCreate(.cgSize, &size))
+        #expect(windowFrame(position: position, size: extent) == CGRect(x: 10, y: 20, width: 300, height: 200))
+    }
+
+    // Regression, from Rectangle's port: a value of another kind was force-cast and crashed Tessera.
+    @Test("an answer of another kind gives no frame")
+    func wrongKind() throws {
+        var size = CGSize(width: 300, height: 200)
+        let extent = try #require(AXValueCreate(.cgSize, &size))
+        #expect(windowFrame(position: "left" as CFString, size: extent) == nil)
+        #expect(windowFrame(position: extent, size: extent) == nil)
     }
 }
 

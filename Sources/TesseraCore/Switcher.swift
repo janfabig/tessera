@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -51,6 +52,22 @@ public func switcherEntries<ID: Hashable>(_ recent: [ID], layouts: [Set<ID>]) ->
 /// place, with `member` first, drawn on top.
 public func memberTile<ID: Equatable>(_ group: [ID], showing member: ID) -> [ID] {
     [member] + group.filter { $0 != member }
+}
+
+/// Of macOS's shortcuts taken over, the ones to turn back on: those that were on. One that was off stays as
+/// it is now: another switcher that had it off may have quit since and turned it back on, and turning it
+/// off again would leave ⌘⇥ dead.
+public func hotKeysToTurnBackOn(_ hotKeys: [Int32], before: [Bool]) -> [Int32] {
+    zip(hotKeys, before).filter(\.1).map(\.0)
+}
+
+/// A window's frame from its position and size as Accessibility gives them; nil for an answer of another kind.
+public func windowFrame(position: CFTypeRef, size: CFTypeRef) -> CGRect? {
+    guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    var frame = CGRect.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &frame.origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &frame.size) else { return nil }
+    return frame
 }
 
 /// Whether a window's picture is taken again: there is none, it is a few seconds old, or it was taken at
@@ -191,8 +208,6 @@ public struct SwitcherKeys {
         }
     }
 
-    /// Entries at these indices of `count` went away, for example because their app quit. The selection
-    /// stays on its entry, or moves to the one after it when it went away itself.
     /// `added` entries were put in front of the full list, which now has `count`. The selection, or the
     /// opened group's place, stays on its entry.
     public mutating func insertInFront(_ added: Int, count: Int) {
@@ -203,6 +218,8 @@ public struct SwitcherKeys {
         }
     }
 
+    /// Entries at these indices of `count` went away, for example because their app quit. The selection
+    /// stays on its entry, or moves to the one after it when it went away itself.
     public mutating func remove(_ removed: [Int], from count: Int) {
         let kept = (0..<count).filter { !removed.contains($0) }
         selection = max(0, min(kept.filter { $0 < selection }.count, kept.count - 1))
