@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// The order in which windows were last used, for the switcher's list.
 public struct RecentWindows<ID: Hashable> {
@@ -44,6 +45,19 @@ public func switcherEntries<ID: Hashable>(_ recent: [ID], layouts: [Set<ID>]) ->
         entries.append(SwitcherEntry(members: entry))
     }
     return entries
+}
+
+/// The windows a tile inside an opened group draws: the whole group, so each member keeps its size and
+/// place, with `member` first, drawn on top.
+public func memberTile<ID: Equatable>(_ group: [ID], showing member: ID) -> [ID] {
+    [member] + group.filter { $0 != member }
+}
+
+/// Whether a window's picture is taken again: there is none, it is a few seconds old, or it was taken at
+/// another size, as after the window was tiled again, which would show it stretched.
+public func thumbnailIsDue(captured: (at: Date, size: CGSize)?, size: CGSize, now: Date) -> Bool {
+    guard let captured else { return true }
+    return now.timeIntervalSince(captured.at) > 3 || captured.size != size
 }
 
 /// The title of a group entry: its apps' names in member order, each app once.

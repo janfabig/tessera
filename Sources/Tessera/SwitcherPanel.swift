@@ -11,6 +11,8 @@ struct PanelEntry {
     let windows: [(number: CGWindowID, frame: CGRect, pictured: Bool, icon: NSImage?)]
     /// Its apps were asked to quit and have not yet: drawn faded until they go or turn out to stay.
     var quitting = false
+    /// Inside an opened group: the window this tile stands for; the group's other windows are drawn faded.
+    var shown: CGWindowID?
 }
 
 /// The switcher's floating panel. It never takes focus, so the app the user is in stays active until
@@ -152,6 +154,7 @@ final class TileView: NSView {
             member.masksToBounds = true
             // No fade when the screenshot replaces the icon: the fading icon would already be stretched to the window.
             member.actions = ["contents": NSNull()]
+            member.opacity = entry.shown.map { $0 == place.id ? 1 : 0.3 } ?? 1
             pictureArea.addSublayer(member)
             memberLayers[place.id] = member
         }

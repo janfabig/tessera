@@ -1,4 +1,5 @@
 import AppKit
+import TesseraCore
 import ScreenCaptureKit
 
 /// The last picture of each window. The switcher shows these at once and refreshes the ones it shows,
@@ -19,12 +20,12 @@ enum Thumbnails {
     /// picture. Windows that cannot be captured, such as minimized ones, keep their last picture. Main thread.
     ///
     /// Captures are throttled: macOS's capture service stalls, for every app, when flooded with one-shot
-    /// captures. Windows pictured in the last few seconds are skipped, at most two captures run at once, the
+    /// captures. Windows pictured in the last few seconds at their current size are skipped, at most two captures run at once, the
     /// list of capturable windows is fetched at most once a second, and what is still waiting when the
     /// panel closes is dropped.
     static func refresh(_ windows: [(number: CGWindowID, frame: CGRect)], maxPoints: CGSize, done: @escaping (CGWindowID) -> Void) {
         let now = Date()
-        let due = windows.filter { images[$0.number] == nil || now.timeIntervalSince(capturedAt[$0.number] ?? .distantPast) > 3 }
+        let due = windows.filter { thumbnailIsDue(captured: captured[$0.number], size: $0.frame.size, now: now) }
         guard allowed, !due.isEmpty else { return }
         // The panel may show on any display; the sharpest one decides, so pictures are never blurry.
         let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
@@ -52,7 +53,7 @@ enum Thumbnails {
                     guard let image else { return }
                     DispatchQueue.main.async {
                         images[window.number] = image
-                        capturedAt[window.number] = Date()
+                        captured[window.number] = (Date(), window.frame.size)
                         done(window.number)
                     }
                 }
@@ -65,8 +66,8 @@ enum Thumbnails {
         lock.withLock { generation += 1 }
     }
 
-    /// Main thread only.
-    private static var capturedAt: [CGWindowID: Date] = [:]
+    /// Main thread only. When each picture was taken, and the window's size then.
+    private static var captured: [CGWindowID: (at: Date, size: CGSize)] = [:]
     private static let queue = DispatchQueue(label: "Tessera.thumbnails", qos: .userInitiated)
     private static let inFlight = DispatchSemaphore(value: 2)
     private static let lock = NSLock()
@@ -91,6 +92,6 @@ enum Thumbnails {
     /// Drops pictures of windows that are gone. Main thread only.
     static func keep(only present: Set<CGWindowID>) {
         images = images.filter { present.contains($0.key) }
-        capturedAt = capturedAt.filter { present.contains($0.key) }
+        captured = captured.filter { present.contains($0.key) }
     }
 }

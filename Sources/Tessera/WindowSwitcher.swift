@@ -61,6 +61,8 @@ final class WindowSwitcher {
     private var hotKeys: [EventHotKeyRef] = []
     private var releaseCheck: Timer?
     private var arrivalCheck: Timer?
+    /// The window used last, whose picture is taken when the user leaves it. Main thread.
+    private var lastUsed: CGWindowID?
     /// On-screen windows the open session is done with: listed, or not switchable.
     private var seenOnScreen = Set<CGWindowID>()
     /// When each on-screen window not yet listed was first noticed.
@@ -116,7 +118,8 @@ final class WindowSwitcher {
     private enum Reaction {
         case start(session: Int, entries: [[SwitchableWindow]], selection: Int, columns: Int, display: CGDirectDisplayID)
         /// A level changed: into a group or back to the full list.
-        case show(entries: [[SwitchableWindow]], selection: Int, columns: Int, display: CGDirectDisplayID)
+        /// `group`: the opened group whose windows the entries are, nil in the full list.
+        case show(entries: [[SwitchableWindow]], group: [SwitchableWindow]?, selection: Int, columns: Int, display: CGDirectDisplayID)
         case select(Int)
         /// The entry's windows, the one to focus first.
         case pick([SwitchableWindow])
@@ -188,6 +191,21 @@ final class WindowSwitcher {
     func noteFocus(on window: CGWindowID) {
         lock.withLock {
             if let pick = lastPick, pick.window != window, ProcessInfo.processInfo.systemUptime - pick.at > 0.15 { lastPick = nil }
+        }
+        guard window != lastUsed else { return }
+        let left = lastUsed
+        lastUsed = window
+        // A moment later, so a window just opened has drawn itself.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.pictureAhead(left: left) }
+    }
+
+    /// Pictures taken ahead, so the switcher rarely shows an icon: the window just left, which the user may
+    /// have changed, and every window on screen without a picture yet.
+    private func pictureAhead(left: CGWindowID?) {
+        guard tap != nil else { return }
+        let wanted = Self.onScreenWindows().filter { $0.number == left || Thumbnails.images[$0.number] == nil }
+        Thumbnails.refresh(wanted.map { ($0.number, $0.frame) }, maxPoints: SwitcherPanel.thumbnailBox) { [weak self] number in
+            self?.panel.refresh(number)
         }
     }
 
@@ -391,10 +409,10 @@ final class WindowSwitcher {
             return .select(selection)
         case .expanded(let selection):
             openGroup = entries[selected]
-            return .show(entries: openGroup!.map { [$0] }, selection: selection, columns: columns, display: display)
+            return .show(entries: openGroup!.map { [$0] }, group: openGroup, selection: selection, columns: columns, display: display)
         case .collapsed(let selection):
             openGroup = nil
-            return .show(entries: entries, selection: selection, columns: columns, display: display)
+            return .show(entries: entries, group: nil, selection: selection, columns: columns, display: display)
         case .picked(let selection):
             let members = entries[selection]
             remember(pick: members[0])
@@ -436,7 +454,7 @@ final class WindowSwitcher {
                 openGroup = nil
                 return .close
             }
-            return .show(entries: level, selection: keys.selection, columns: columns, display: display)
+            return .show(entries: level, group: openGroup, selection: keys.selection, columns: columns, display: display)
         }
         react(reaction)
     }
@@ -462,10 +480,10 @@ final class WindowSwitcher {
                 watchForRelease()
                 watchForNewWindows()
                 forgetClosedWindows()
-            case .show(let entries, let selection, let columns, let display):
+            case .show(let entries, let group, let selection, let columns, let display):
                 let visible = panel.isVisible
                 let quitting = lock.withLock { self.quitting }
-                panel.arrange(entries.map { panelEntry($0, quitting: quitting) }, columns: columns, on: display)
+                panel.arrange(panelEntries(entries, group: group, quitting: quitting), columns: columns, on: display)
                 panel.select(selection)
                 if visible { panel.present() }
             case .select(let selection):
@@ -548,7 +566,7 @@ final class WindowSwitcher {
             entries = Array((new.map { [$0] } + entries).prefix(capacity))
             keys.insertInFront(new.count, count: entries.count)
             guard openGroup == nil else { return nil }
-            return .show(entries: entries, selection: keys.selection, columns: columns, display: display)
+            return .show(entries: entries, group: nil, selection: keys.selection, columns: columns, display: display)
         }
         react(reaction)
         Thumbnails.refresh(windows.filter(\.visible).map { ($0.number, $0.frame) }, maxPoints: SwitcherPanel.thumbnailBox) { [weak self] number in
@@ -557,14 +575,16 @@ final class WindowSwitcher {
     }
 
     /// Other apps' normal windows on screen, as the window server lists them.
-    private static func onScreenWindows() -> [(number: CGWindowID, pid: pid_t)] {
+    private static func onScreenWindows() -> [(number: CGWindowID, pid: pid_t, frame: CGRect)] {
         let own = ProcessInfo.processInfo.processIdentifier
         return (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
             .compactMap { info in
                 guard info[kCGWindowLayer as String] as? Int == 0,
                       let number = info[kCGWindowNumber as String] as? CGWindowID,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != own else { return nil }
-                return (number, pid)
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != own,
+                      let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                      let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+                return (number, pid, frame)
             }
     }
 
@@ -602,7 +622,7 @@ final class WindowSwitcher {
     private func showCurrentLevel() {
         react(lock.withLock {
             guard keys.isActive else { return nil }
-            return .show(entries: openGroup.map { $0.map { [$0] } } ?? entries, selection: keys.selection, columns: columns, display: display)
+            return .show(entries: openGroup.map { $0.map { [$0] } } ?? entries, group: openGroup, selection: keys.selection, columns: columns, display: display)
         })
     }
 
@@ -624,15 +644,28 @@ final class WindowSwitcher {
         publishSwitcherSnapshot()
     }
 
-    private func panelEntry(_ members: [SwitchableWindow], quitting: Set<pid_t>) -> PanelEntry {
-        let apps = members.map { NSRunningApplication(processIdentifier: $0.pid) }
+    /// Inside an opened group each tile stands for one window, but draws the whole group, so every member
+    /// keeps its size and place: a quarter never looks larger than a half.
+    private func panelEntries(_ entries: [[SwitchableWindow]], group: [SwitchableWindow]?, quitting: Set<pid_t>) -> [PanelEntry] {
+        guard let group else { return entries.map { panelEntry($0, quitting: quitting) } }
+        let byNumber = Dictionary(group.map { ($0.number, $0) }) { first, _ in first }
+        return entries.map { entry in
+            let drawn = memberTile(group.map(\.number), showing: entry[0].number).compactMap { byNumber[$0] }
+            return panelEntry(drawn, quitting: quitting, shown: entry[0])
+        }
+    }
+
+    /// `shown`: the one window of `members` this tile stands for; the others are drawn faded.
+    private func panelEntry(_ members: [SwitchableWindow], quitting: Set<pid_t>, shown: SwitchableWindow? = nil) -> PanelEntry {
+        let named = shown.map { [$0] } ?? members
+        let apps = named.map { NSRunningApplication(processIdentifier: $0.pid) }
         let names = apps.map { $0?.localizedName ?? "?" }
-        let title = members.count == 1 ? (members[0].title.isEmpty ? names[0] : members[0].title) : groupTitle(names)
+        let title = named.count == 1 ? (named[0].title.isEmpty ? names[0] : named[0].title) : groupTitle(names)
         var seen = Set<pid_t>()
-        let icons = zip(members, apps).compactMap { member, app in seen.insert(member.pid).inserted ? app?.icon : nil }
+        let icons = zip(named, apps).compactMap { member, app in seen.insert(member.pid).inserted ? app?.icon : nil }
         return PanelEntry(title: title, icons: icons,
-                          windows: zip(members, apps).map { ($0.number, $0.frame, $0.visible, $1?.icon) },
-                          quitting: members.allSatisfy { quitting.contains($0.pid) })
+                          windows: members.map { ($0.number, $0.frame, $0.visible, NSRunningApplication(processIdentifier: $0.pid)?.icon) },
+                          quitting: named.allSatisfy { quitting.contains($0.pid) }, shown: shown?.number)
     }
 
 

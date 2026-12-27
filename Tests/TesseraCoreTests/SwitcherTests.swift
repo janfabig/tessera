@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import TesseraCore
 
@@ -75,6 +76,45 @@ struct GroupTitleTests {
     @Test("an app with several members is named once")
     func sameAppOnce() {
         #expect(groupTitle(["Ghostty", "Code", "Ghostty"]) == "Ghostty + Code")
+    }
+}
+
+@Suite("Drawing a window inside an opened group")
+struct MemberTileTests {
+    // Regression, from Rectangle's port: inside an opened group each window filled its tile, so two
+    // quarters looked larger than a half.
+    @Test("a member's tile draws the whole group with the member on top")
+    func wholeGroupMemberOnTop() {
+        #expect(memberTile(["half", "top", "bottom"], showing: "top") == ["top", "half", "bottom"])
+        #expect(memberTile(["half", "top"], showing: "half") == ["half", "top"])
+    }
+}
+
+@Suite("Deciding when a window's picture is taken again")
+struct ThumbnailDueTests {
+    let now = Date(timeIntervalSinceReferenceDate: 1000)
+    let half = CGSize(width: 960, height: 1055)
+
+    @Test("a window without a picture is due")
+    func noPicture() {
+        #expect(thumbnailIsDue(captured: nil, size: half, now: now))
+    }
+
+    @Test("a recent picture at the same size is kept")
+    func recentSameSize() {
+        #expect(!thumbnailIsDue(captured: (now.addingTimeInterval(-1), half), size: half, now: now))
+    }
+
+    @Test("an old picture is due")
+    func old() {
+        #expect(thumbnailIsDue(captured: (now.addingTimeInterval(-4), half), size: half, now: now))
+    }
+
+    // Regression, from Rectangle's port: a window tiled again at another size kept its old picture,
+    // stretched, for three seconds.
+    @Test("a recent picture at another size is due")
+    func recentOtherSize() {
+        #expect(thumbnailIsDue(captured: (now.addingTimeInterval(-1), half), size: CGSize(width: 1280, height: 1055), now: now))
     }
 }
 
